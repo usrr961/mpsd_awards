@@ -4,6 +4,7 @@ import csv
 import json
 import math
 import re
+from copy import deepcopy
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -29,11 +30,16 @@ from config import (AWARD_MESSAGE_FILE, DASHBOARD_DEFAULT_HEIGHT, DASHBOARD_DEFA
                     SMTP_SERVER, SMTP_TIMEOUT, SMTP_USE_SSL, SMTP_USE_TLS, SENDER_EMAIL,
                     SMTP_USERNAME, WEB_RESOURCES_FILE)
 from database import AwardOverride, PinHistory, SessionLocal, Student, Submission
+from document_templates import (
+    DOCUMENT_PARAMETER_KEYS, document_text,
+    load_document_settings, save_document_settings,
+)
 from email_dispatcher import (build_counselor_google_form_url, generate_counselor_token,
                               send_email, test_smtp_connection)
 from importer import (
     active_graduation_years, import_counselor_form_responses, import_form_responses,
-    import_student_directory, rollover_students,
+    import_student_award_history, import_student_directory, is_student_award_history_file,
+    rollover_students,
 )
 from web_server import LANPortal, local_ip_addresses
 
@@ -61,6 +67,36 @@ class GradeDialog(QDialog):
 
     def grades(self):
         return {check.text().split()[-1] for check in self.checks if check.isChecked()}
+
+
+def pin_history_matrix(students):
+    students = [student for student in students if student.pin_history]
+    academic_years = sorted({
+        record.academic_year
+        for student in students
+        for record in student.pin_history
+    })
+    headers = ["Email", "Student ID", "Full Name", "Grade"]
+    headers.extend(f"{year or 'Unassigned Year'} Pin" for year in academic_years)
+    headers.extend(["Owl Write-up", "Requested"])
+
+    rows = []
+    for student in students:
+        awards_by_year = defaultdict(list)
+        owl_records = []
+        for record in student.pin_history:
+            if record.pin_awarded == "Owl":
+                owl_records.append(record)
+            awards_by_year[record.academic_year].append(record.pin_awarded)
+        values = [student.email, student.student_id or "", student.full_name, student.grade_level or ""]
+        for year in academic_years:
+            values.append(" + ".join(dict.fromkeys(awards_by_year[year])))
+        values.extend([
+            "Received" if any(record.owl_writeup for record in owl_records) else ("Pending" if owl_records else "-"),
+            "Yes" if any(record.owl_requested for record in owl_records) else "No",
+        ])
+        rows.append(values)
+    return headers, rows
 
 
 class CollapsibleSection(QWidget):
@@ -148,6 +184,17 @@ class EmailComposerDialog(QDialog):
 
     def send_all(self):
         recipient_field = self.recipient.currentText()
+        used_parameters = set(re.findall(r"\{([^{}]+)\}", self.body.toPlainText())) & set(DOCUMENT_PARAMETER_KEYS)
+        missing_parameters = sorted(
+            key for key in used_parameters
+            if any(not str(row.get(key, "")).strip() for row in self.rows)
+        )
+        if missing_parameters:
+            QMessageBox.warning(
+                self, "Invitation details missing",
+                "Complete these fields in Document Settings before sending: " + ", ".join(missing_parameters),
+            )
+            return
         rendered = []
         for row in self.rows:
             recipient = str(row.get(recipient_field, "")).strip()
@@ -179,6 +226,7 @@ class CSADashboard(QMainWindow):
         self.setWindowTitle("CSA Management System - Montclair Public Schools")
         self.summaries = []
         self.rubric_percentage = float(OWL_TOP_PERCENTAGE)
+        self.document_settings = load_document_settings()
         self._launch_size_applied = False
         self.portal = LANPortal()
         self._build_ui()
@@ -242,6 +290,7 @@ class CSADashboard(QMainWindow):
         self.tabs.addTab(self._counselor_tab(), "4. Counselor Owl Hub")
         self.tabs.addTab(self._stats_tab(), "5. Award Stats")
         self.tabs.addTab(self._email_tab(), "6. Email Center")
+        self.tabs.addTab(self._document_settings_tab(), "7. Document Settings")
         root.addWidget(self.tabs)
         self.status = QLabel("SQLite database")
         root.addWidget(self.status)
@@ -475,7 +524,7 @@ class CSADashboard(QMainWindow):
         layout = QVBoxLayout(tab)
         actions = QGroupBox("Import and Rollover Actions")
         grid = QGridLayout(actions)
-        grid.addWidget(self._button("Import Hours CSV/XLSX", self.import_hours), 0, 0)
+        grid.addWidget(self._button("Import Hours / 2027 Pin History", self.import_hours), 0, 0)
         grid.addWidget(self._button("Import Student Roster", self.import_roster), 0, 1)
         grid.addWidget(self._button("Import Counselor Responses", self.import_counselor), 0, 2)
         grid.addWidget(self._button("Run School-Year Rollover", self.rollover), 1, 0)
@@ -486,7 +535,8 @@ class CSADashboard(QMainWindow):
         text.setReadOnly(True)
         text.setPlainText(
             "Templates are in the data folder.\n\n"
-            "Hours import: Email, School Year, Hours Submitted, File Upload URL\n"
+            "Hours import: Email, School Year (ignored), Hours Submitted, File Upload URL\n"
+            "2027 pin history: Student ID, Grade 09-12 Pin, Class Of\n"
             "Roster import: Email, Student ID, Full Name, Grade Level, Counselor Email, Graduation Year, Owl Rubric Score\n"
             "Counselor responses: Timestamp, Username, Student ID, Student Name, Owl Pin Blurb, JWT (DO NOT EDIT), Confirm\n\n"
             "Rollover advances active students one grade, graduates grade 12, and appends new roster students."
@@ -542,12 +592,31 @@ class CSADashboard(QMainWindow):
     def _history_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
+        filters = QGroupBox("Pin History Filters")
+        row = QHBoxLayout(filters)
+        self.history_search = QLineEdit()
+        self.history_search.setPlaceholderText("Search by name, student ID, or email...")
+        self.history_search.textChanged.connect(self.refresh_history)
+        self.history_grade_filter = QComboBox()
+        self.history_grade_filter.addItems(["All Grades", "9", "10", "11", "12"])
+        self.history_grade_filter.currentTextChanged.connect(self.refresh_history)
+        self.history_award_filter = QComboBox()
+        self.history_award_filter.addItems(["All Awards", *AWARD_ORDER, "Owl"])
+        self.history_award_filter.currentTextChanged.connect(self.refresh_history)
+        self.history_status_filter = QComboBox()
+        self.history_status_filter.addItems(["Active Students Only", "All Students", "Graduated Only"])
+        self.history_status_filter.currentTextChanged.connect(self.refresh_history)
+        for label, widget in (("Search", self.history_search), ("Grade", self.history_grade_filter),
+                              ("Award", self.history_award_filter), ("Status", self.history_status_filter)):
+            row.addWidget(QLabel(label))
+            row.addWidget(widget)
+        row.addWidget(self._button("Refresh", self.refresh_history))
+        layout.addWidget(filters)
         top = QHBoxLayout()
-        top.addWidget(QLabel("Every recorded pin award, by student and academic year"))
         top.addStretch()
         top.addWidget(self._button("Export Pin History CSV", self.export_history))
         layout.addLayout(top)
-        self.history_table = self._table(["Email", "Student ID", "Full Name", "Grade", "Academic Year", "Pin Awarded", "Year Hours", "Owl Write-up", "Requested"])
+        self.history_table = self._table(["Email", "Student ID", "Full Name", "Grade"])
         layout.addWidget(self.history_table)
         return tab
 
@@ -632,7 +701,7 @@ class CSADashboard(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         settings_group = QGroupBox("SMTP account")
-        form = QFormLayout(settings_group)
+        form = QGridLayout(settings_group)
         self.smtp_server = QLineEdit(SMTP_SERVER)
         self.smtp_port = QSpinBox()
         self.smtp_port.setRange(1, 65535)
@@ -650,37 +719,144 @@ class CSADashboard(QMainWindow):
         self.smtp_tls.setChecked(SMTP_USE_TLS)
         self.smtp_ssl = QCheckBox("Use SSL")
         self.smtp_ssl.setChecked(SMTP_USE_SSL)
-        form.addRow("SMTP server", self.smtp_server)
-        form.addRow("SMTP port", self.smtp_port)
-        form.addRow("Username", self.smtp_username)
-        form.addRow("Password", self.smtp_password)
-        form.addRow("From address", self.smtp_from)
-        form.addRow("Timeout (seconds)", self.smtp_timeout)
-        form.addRow("File producer", self.file_producer)
-        form.addRow("File publisher", self.file_publisher)
+        for row, left_label, left_field, right_label, right_field in (
+            (0, "SMTP server", self.smtp_server, "SMTP port", self.smtp_port),
+            (1, "Username", self.smtp_username, "Password", self.smtp_password),
+            (2, "From address", self.smtp_from, "Timeout (seconds)", self.smtp_timeout),
+            (3, "File producer", self.file_producer, "File publisher", self.file_publisher),
+        ):
+            form.addWidget(QLabel(left_label), row, 0)
+            form.addWidget(left_field, row, 1)
+            form.addWidget(QLabel(right_label), row, 2)
+            form.addWidget(right_field, row, 3)
         security = QHBoxLayout()
         security.addWidget(self.smtp_tls)
         security.addWidget(self.smtp_ssl)
         security.addStretch()
-        form.addRow("Security", security)
+        form.addWidget(QLabel("Security"), 4, 0)
+        form.addLayout(security, 4, 1, 1, 3)
+        form.setColumnStretch(1, 1)
+        form.setColumnStretch(3, 1)
         settings_buttons = QHBoxLayout()
         settings_buttons.addWidget(self._button("Test SMTP Connection", self.test_smtp))
-        settings_buttons.addWidget(QLabel("Values default from CSA_SMTP_* environment variables and apply to new composers."))
         settings_buttons.addStretch()
         layout.addWidget(settings_group)
         layout.addLayout(settings_buttons)
-        actions = QGroupBox("Autocrat replacements")
-        action_layout = QGridLayout(actions)
-        action_layout.addWidget(QLabel("Open a composer, choose the recipient column, edit the subject/body, preview a row, then send all."), 0, 0, 1, 3)
-        action_layout.addWidget(self._button("Send Counselor Emails", self.compose_counselor), 1, 0)
-        action_layout.addWidget(self._button("Send Student Award Emails", self.compose_student_awards), 1, 1)
-        action_layout.addWidget(self._button("Send Senior Award Emails", self.compose_senior_awards), 1, 2)
-        action_layout.addWidget(self._button("Counselor Word + Excel", self.export_counselor_mail_merge), 2, 0)
-        action_layout.addWidget(self._button("Student Word + Excel", self.export_student_mail_merge), 2, 1)
-        action_layout.addWidget(self._button("Senior Word + Excel", self.export_senior_mail_merge), 2, 2)
-        layout.addWidget(actions)
+        actions = QGridLayout()
+        send_group = QGroupBox("Send award invitations")
+        send_layout = QGridLayout(send_group)
+        send_layout.addWidget(self._button("Counselor Owl Requests", self.compose_counselor), 0, 0)
+        send_layout.addWidget(self._button("Grades 9-11 Awards", self.compose_student_awards), 0, 1)
+        send_layout.addWidget(self._button("Senior Service Pins", self.compose_senior_awards), 1, 0)
+        send_layout.addWidget(self._button("Senior MHS Awards Night", self.compose_senior_mhs_awards), 1, 1)
+        files_group = QGroupBox("Create files")
+        files_layout = QGridLayout(files_group)
+        files_layout.addWidget(self._button("Counselor Word + Excel", self.export_counselor_mail_merge), 0, 0)
+        files_layout.addWidget(self._button("Student Word + Excel", self.export_student_mail_merge), 0, 1)
+        files_layout.addWidget(self._button("Senior Word + Excel", self.export_senior_mail_merge), 1, 0)
+        files_layout.addWidget(self._button("Awards Names DOCX", self.export_awards_names_docx), 1, 1)
+        actions.addWidget(send_group, 0, 0)
+        actions.addWidget(files_group, 0, 1)
+        layout.addLayout(actions)
         layout.addStretch()
         return tab
+
+    def _document_settings_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        self.use_word_templates = QCheckBox("Use Word documents for award email text")
+        self.use_word_templates.setChecked(self.document_settings["use_word_templates"])
+        layout.addWidget(self.use_word_templates)
+
+        columns = QGridLayout()
+        templates_group = QGroupBox("Word templates")
+        templates_form = QFormLayout(templates_group)
+        self.document_template_paths = {}
+        template_labels = {
+            "grade": "Grades 9-11 award invitation",
+            "senior": "Senior Service Pin invitation",
+            "mhs_senior": "Senior MHS Awards invitation",
+            "names": "Awards program names (not sent)",
+        }
+        for key, label in template_labels.items():
+            row = QHBoxLayout()
+            path_input = QLineEdit(self.document_settings["templates"][key])
+            browse = self._button("Browse", lambda _checked=False, field=path_input: self._browse_document_template(field))
+            edit = self._button("Edit", lambda _checked=False, field=path_input: self._open_document_template(field))
+            row.addWidget(path_input, 1)
+            row.addWidget(browse)
+            row.addWidget(edit)
+            templates_form.addRow(label, row)
+            self.document_template_paths[key] = path_input
+        columns.addWidget(templates_group, 0, 0)
+
+        params_group = QGroupBox("Invitation parameters")
+        params_form = QFormLayout(params_group)
+        self.document_param_fields = {}
+        param_labels = {
+            "letter_date": "Letter date",
+            "event_date": "Event date and day",
+            "event_year": "Event year",
+            "event_time": "Event time",
+            "event_location": "Event location",
+            "rsvp_url": "RSVP Google Form URL",
+            "rsvp_instructions": "RSVP instructions",
+            "pickup_start_date": "Pin pickup start date",
+            "pickup_end_date": "Pin pickup end date",
+            "pickup_location": "Pin pickup location",
+        }
+        for key, label in param_labels.items():
+            field = QLineEdit(self.document_settings["params"][key])
+            params_form.addRow(label, field)
+            self.document_param_fields[key] = field
+        columns.addWidget(params_group, 0, 1)
+        columns.setColumnStretch(0, 1)
+        columns.setColumnStretch(1, 1)
+        layout.addLayout(columns)
+
+        subjects_group = QGroupBox("Email subjects")
+        subjects_form = QFormLayout(subjects_group)
+        self.document_subject_fields = {}
+        for key, label in (("grade", "Grades 9-11"), ("senior", "Senior Service Pin"),
+                           ("mhs_senior", "Senior MHS Awards")):
+            field = QLineEdit(self.document_settings["subjects"][key])
+            subjects_form.addRow(label, field)
+            self.document_subject_fields[key] = field
+        bottom = QHBoxLayout()
+        bottom.addWidget(subjects_group, 1)
+        bottom.addWidget(self._button("Save Document Settings", self.save_document_settings_ui))
+        layout.addLayout(bottom)
+        layout.addStretch()
+        return tab
+
+    def _browse_document_template(self, field):
+        path, _ = QFileDialog.getOpenFileName(self, "Select Word template", field.text(), "Word documents (*.docx)")
+        if path:
+            field.setText(path)
+
+    def _open_document_template(self, field):
+        path = Path(field.text()).expanduser()
+        if not path.is_file():
+            QMessageBox.warning(self, "Template not found", f"Word template does not exist:\n{path}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
+
+    def save_document_settings_ui(self):
+        self.document_settings = self._current_document_settings()
+        try:
+            save_document_settings(self.document_settings)
+        except OSError as error:
+            QMessageBox.critical(self, "Document settings", str(error))
+            return
+        self.status.setText("Document template settings saved")
+
+    def _current_document_settings(self):
+        return {
+            "use_word_templates": self.use_word_templates.isChecked(),
+            "templates": {key: field.text().strip() for key, field in self.document_template_paths.items()},
+            "subjects": {key: field.text() for key, field in self.document_subject_fields.items()},
+            "params": {key: field.text() for key, field in self.document_param_fields.items()},
+        }
 
     def _table(self, headers):
         table = QTableWidget(0, len(headers))
@@ -758,17 +934,29 @@ class CSADashboard(QMainWindow):
     def refresh_history(self):
         if not hasattr(self, "history_table"):
             return
+        students = [student for student in self._students() if student.pin_history]
+        headers, rows = pin_history_matrix(students)
+        self.history_table.setColumnCount(len(headers))
+        self.history_table.setHorizontalHeaderLabels(headers)
         self.history_table.setRowCount(0)
-        for student in self._students():
-            hours_by_year = defaultdict(float)
-            for submission in student.submissions:
-                hours_by_year[submission.school_year] += submission.hours_submitted
-            for pin in sorted(student.pin_history, key=lambda record: (record.academic_year, record.id)):
-                values = [student.email, student.student_id or "", student.full_name, student.grade_level or "",
-                          pin.academic_year, pin.pin_awarded, f"{hours_by_year[pin.academic_year]:.1f}",
-                          "Received" if pin.owl_writeup else ("Pending" if pin.pin_awarded == "Owl" else "-"),
-                          "Yes" if pin.owl_requested else "No"]
-                self._add_row(self.history_table, values)
+        query = self.history_search.text().lower().strip()
+        grade_filter = self.history_grade_filter.currentText()
+        award_filter = self.history_award_filter.currentText()
+        status_filter = self.history_status_filter.currentText()
+        for student, values in zip(students, rows):
+            if query and query not in f"{student.email} {student.student_id or ''} {student.full_name}".lower():
+                continue
+            if grade_filter != "All Grades" and str(student.grade_level) != grade_filter:
+                continue
+            if award_filter != "All Awards" and not any(
+                record.pin_awarded == award_filter for record in student.pin_history
+            ):
+                continue
+            if status_filter == "Active Students Only" and student.status != "ACTIVE":
+                continue
+            if status_filter == "Graduated Only" and student.status != "GRADUATED":
+                continue
+            self._add_row(self.history_table, values)
 
     def refresh_counselors(self):
         if not hasattr(self, "counselor_table"):
@@ -1091,9 +1279,12 @@ class CSADashboard(QMainWindow):
         return path
 
     def import_hours(self):
-        path = self._choose_file("Import service hours", "CSV/XLSX (*.csv *.xlsx *.xlsm)")
+        path = self._choose_file("Import service hours or 2027 pin history", "CSV/XLSX (*.csv *.xlsx *.xlsm)")
         if path:
-            self._run_import(import_form_responses, path, "service submissions")
+            if is_student_award_history_file(path):
+                self._run_import(import_student_award_history, path, "pin-history records")
+            else:
+                self._run_import(import_form_responses, path, "service submissions")
 
     def import_roster(self):
         path = self._choose_file("Import student roster", "CSV/XLSX (*.csv *.xlsx *.xlsm)")
@@ -1158,26 +1349,108 @@ class CSADashboard(QMainWindow):
         }
 
     @staticmethod
-    def _add_merge_field(paragraph, field_name):
+    def _merge_field_runs(field_name, source_run=None):
+        def create_run():
+            run = deepcopy(source_run._r) if source_run is not None else OxmlElement("w:r")
+            for child in list(run):
+                if child.tag != qn("w:rPr"):
+                    run.remove(child)
+            return run
+
+        begin_run = create_run()
         begin = OxmlElement("w:fldChar")
         begin.set(qn("w:fldCharType"), "begin")
+        begin_run.append(begin)
+
+        instruction_run = create_run()
         instruction = OxmlElement("w:instrText")
         instruction.set(qn("xml:space"), "preserve")
         instruction.text = f" MERGEFIELD {field_name} "
+        instruction_run.append(instruction)
+
+        separate_run = create_run()
         separate = OxmlElement("w:fldChar")
         separate.set(qn("w:fldCharType"), "separate")
+        separate_run.append(separate)
+
+        result_run = create_run()
         placeholder = OxmlElement("w:t")
         placeholder.text = f"«{field_name}»"
-        separate_run = OxmlElement("w:r")
-        separate_run.append(placeholder)
+        result_run.append(placeholder)
+
+        end_run = create_run()
         end = OxmlElement("w:fldChar")
         end.set(qn("w:fldCharType"), "end")
-        run = paragraph.add_run()
-        run._r.append(begin)
-        run._r.append(instruction)
-        run._r.append(separate)
-        run._r.append(separate_run)
-        run._r.append(end)
+        end_run.append(end)
+        return [begin_run, instruction_run, separate_run, result_run, end_run]
+
+    @classmethod
+    def _add_merge_field(cls, paragraph, field_name):
+        for run in cls._merge_field_runs(field_name):
+            paragraph._p.append(run)
+
+    @staticmethod
+    def _template_text_run(text, source_run):
+        run = deepcopy(source_run._r)
+        for child in list(run):
+            if child.tag != qn("w:rPr"):
+                run.remove(child)
+        for segment in re.split(r"([\n\t])", text):
+            if segment == "\n":
+                run.append(OxmlElement("w:br"))
+            elif segment == "\t":
+                run.append(OxmlElement("w:tab"))
+            elif segment:
+                text_element = OxmlElement("w:t")
+                if segment[:1].isspace() or segment[-1:].isspace():
+                    text_element.set(qn("xml:space"), "preserve")
+                text_element.text = segment
+                run.append(text_element)
+        return run
+
+    @classmethod
+    def _replace_template_merge_fields(cls, document):
+        def table_paragraphs(table):
+            for row in table.rows:
+                for cell in row.cells:
+                    yield from cell.paragraphs
+                    for nested_table in cell.tables:
+                        yield from table_paragraphs(nested_table)
+
+        paragraphs = list(document.paragraphs)
+        for table in document.tables:
+            paragraphs.extend(table_paragraphs(table))
+        for section in document.sections:
+            for story in (section.header, section.first_page_header, section.even_page_header,
+                          section.footer, section.first_page_footer, section.even_page_footer):
+                paragraphs.extend(story.paragraphs)
+                for table in story.tables:
+                    paragraphs.extend(table_paragraphs(table))
+
+        for paragraph in paragraphs:
+            for source_run in list(paragraph.runs):
+                matches = list(re.finditer(r"\{([^{}]+)\}", source_run.text))
+                if not matches:
+                    continue
+                if any(
+                    child.tag not in {qn("w:rPr"), qn("w:t"), qn("w:br"), qn("w:tab")}
+                    for child in source_run._r
+                ):
+                    raise ValueError("A Word template placeholder shares a run with non-text content.")
+                replacements = []
+                cursor = 0
+                for match in matches:
+                    if match.start() > cursor:
+                        replacements.append(cls._template_text_run(source_run.text[cursor:match.start()], source_run))
+                    replacements.extend(cls._merge_field_runs(match.group(1), source_run))
+                    cursor = match.end()
+                if cursor < len(source_run.text):
+                    replacements.append(cls._template_text_run(source_run.text[cursor:], source_run))
+                parent = source_run._r.getparent()
+                insertion_index = parent.index(source_run._r)
+                parent.remove(source_run._r)
+                for offset, replacement in enumerate(replacements):
+                    parent.insert(insertion_index + offset, replacement)
 
     @classmethod
     def _add_template_line(cls, document, line):
@@ -1192,7 +1465,7 @@ class CSADashboard(QMainWindow):
             paragraph.add_run(line[cursor:])
         return paragraph
 
-    def _write_mail_merge_package(self, name, rows, subject, body):
+    def _write_mail_merge_package(self, name, rows, subject, body, template_path=None):
         if not rows:
             QMessageBox.information(self, "No recipients", "There are no matching recipients for this mail merge.")
             return
@@ -1226,20 +1499,23 @@ class CSADashboard(QMainWindow):
             sheet.column_dimensions[column[0].column_letter].width = width
         workbook.save(workbook_path)
 
-        document = Document()
+        document = Document(str(template_path)) if template_path else Document()
         document.core_properties.title = f"CSA {name.replace('_', ' ').title()} Mail Merge"
         document.core_properties.author = self.file_producer.text().strip()
         document.core_properties.last_modified_by = self.file_publisher.text().strip()
         document.core_properties.subject = "Community Service Awards mail merge template"
         document.core_properties.comments = f"Producer: {self.file_producer.text().strip()} | Publisher: {self.file_publisher.text().strip()}"
-        document.add_heading("Community Service Awards", level=1)
-        self._add_template_line(document, f"Email subject: {subject}")
-        document.add_paragraph()
-        for line in body.splitlines() or [""]:
-            self._add_template_line(document, line)
-        document.add_paragraph()
-        document.add_paragraph("Mail merge recipient field: ")
-        self._add_merge_field(document.paragraphs[-1], "recipient_email")
+        if template_path:
+            self._replace_template_merge_fields(document)
+        else:
+            document.add_heading("Community Service Awards", level=1)
+            self._add_template_line(document, f"Email subject: {subject}")
+            document.add_paragraph()
+            for line in body.splitlines() or [""]:
+                self._add_template_line(document, line)
+            document.add_paragraph()
+            document.add_paragraph("Mail merge recipient field: ")
+            self._add_merge_field(document.paragraphs[-1], "recipient_email")
         document.save(document_path)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(workbook_path.resolve())))
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(document_path.resolve())))
@@ -1266,16 +1542,96 @@ class CSADashboard(QMainWindow):
         )
 
     def export_student_mail_merge(self):
+        fallback = "Dear {student_name},\n\n{award_message}\n\nYou have qualified for the {award} Community Service Award with {total_hours} service hours.\n\nCSA Team"
+        try:
+            subject, body = self._award_document_content("grade", fallback)
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Word template", str(error))
+            return
+        settings = self._current_document_settings() if hasattr(self, "document_param_fields") else self.document_settings
+        template_path = Path(settings["templates"]["grade"]).expanduser() if settings["use_word_templates"] else None
         self._write_mail_merge_package(
-            "students", self._student_email_rows(), "CSA award result for {student_name}",
-            "Dear {student_name},\n\n{award_message}\n\nYou have qualified for the {award} Community Service Award with {total_hours} service hours.\n\nCSA Team",
+            "students", self._student_email_rows(underclassmen_only=True), subject, body, template_path
         )
 
     def export_senior_mail_merge(self):
+        fallback = "Dear {student_name},\n\nYou are invited to attend the Senior Awards Program to receive your {award} Service Pin. The program will take place on {event_date} at {event_time} in {event_location}.\n\nWe look forward to seeing you and your family.\n\nVery truly yours,\nJeffrey A. Freeman\nPrincipal\nMontclair High School"
+        try:
+            subject, body = self._award_document_content("senior", fallback)
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Word template", str(error))
+            return
+        settings = self._current_document_settings() if hasattr(self, "document_param_fields") else self.document_settings
+        template_path = Path(settings["templates"]["senior"]).expanduser() if settings["use_word_templates"] else None
         self._write_mail_merge_package(
-            "seniors", self._student_email_rows(seniors_only=True), "Senior Community Service Award for {student_name}",
-            "Dear {student_name},\n\n{award_message}\n\nThis message recognizes your Community Service Award as a senior. Your recorded award is {award}, with {total_hours} service hours.\n\nCSA Team",
+            "seniors", self._student_email_rows(seniors_only=True), subject, body, template_path
         )
+
+    @staticmethod
+    def _replace_doc_paragraph(paragraph, text):
+        if paragraph.runs:
+            paragraph.runs[0].text = text
+            for run in paragraph.runs[1:]:
+                run.text = ""
+        else:
+            paragraph.add_run(text)
+
+    def export_awards_names_docx(self):
+        grades = self._grades("Choose the grade for the awards program names document")
+        if not grades:
+            return
+        grades = sorted(grades)
+        settings = self._current_document_settings()
+        template_path = Path(settings["templates"]["names"]).expanduser()
+        if not template_path.is_file():
+            QMessageBox.critical(self, "Word template", f"Names template not found:\n{template_path}")
+            return
+        output_path, _ = QFileDialog.getSaveFileName(
+            self, "Save awards program names document", "csa_awards_names.docx", "Word document (*.docx)"
+        )
+        if not output_path:
+            return
+        try:
+            base_path = Path(output_path)
+            for grade in grades:
+                award_names = {award: [] for award in (*AWARD_ORDER, "Owl")}
+                for summary in self.summaries:
+                    student = summary["student"]
+                    if str(student.grade_level) != grade or student.status != "ACTIVE":
+                        continue
+                    service_award = summary.get("hour_pin") or ""
+                    award_label = summary.get("award_label") or summary["current_pin"] or ""
+                    if service_award in award_names:
+                        award_names[service_award].append(student.full_name)
+                    if "Owl" in award_label.split(" + ") and student.full_name not in award_names["Owl"]:
+                        award_names["Owl"].append(student.full_name)
+
+                document = Document(str(template_path))
+                for paragraph in document.paragraphs:
+                    if "<<" not in paragraph.text:
+                        continue
+                    replacement = re.sub(
+                        r"<<([^<>]+)>>",
+                        lambda match: (
+                            f"Grade {grade}" if match.group(1).strip().upper() == "GRADE"
+                            else ", ".join(award_names.get(match.group(1).strip(), []))
+                        ),
+                        paragraph.text,
+                    )
+                    self._replace_doc_paragraph(paragraph, replacement)
+                destination = base_path if len(grades) == 1 else base_path.with_name(
+                    f"{base_path.stem}_grade_{grade}{base_path.suffix}"
+                )
+                document.save(destination)
+        except OSError as error:
+            QMessageBox.critical(self, "Document export failed", str(error))
+            return
+        for grade in grades:
+            destination = base_path if len(grades) == 1 else base_path.with_name(
+                f"{base_path.stem}_grade_{grade}{base_path.suffix}"
+            )
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(destination.resolve())))
+        self.status.setText(f"Created awards program names document(s) for grades {', '.join(grades)}")
 
     def _mail_merge_counselor_rows(self):
         rows = []
@@ -1325,13 +1681,16 @@ class CSADashboard(QMainWindow):
             "Dear Counselor,\n\n{student_name} has earned an Owl Pin. Please submit a one-paragraph write-up here:\n{google_form_url}\n\nThank you,\nCSA Team",
         )
 
-    def _student_email_rows(self, seniors_only=False):
+    def _student_email_rows(self, seniors_only=False, underclassmen_only=False, template_key="grade"):
         rows = []
+        settings = self._current_document_settings() if hasattr(self, "document_param_fields") else self.document_settings
         for summary in self.summaries:
             student = summary["student"]
             if student.status != "ACTIVE" or not student.email or not summary["current_pin"]:
                 continue
             if seniors_only and str(student.grade_level) != "12":
+                continue
+            if underclassmen_only and str(student.grade_level) not in {"9", "10", "11"}:
                 continue
             rows.append({
                 "recipient_email": student.email,
@@ -1346,21 +1705,54 @@ class CSADashboard(QMainWindow):
                 "award_message": self._award_message(),
                 "counselor_email": student.counselor_email or "",
                 "email_subject": f"CSA award result for {student.full_name}",
+                **settings["params"],
             })
         return rows
 
+    def _award_document_content(self, template_key, fallback_body):
+        settings = self._current_document_settings() if hasattr(self, "document_param_fields") else self.document_settings
+        if not settings["use_word_templates"]:
+            return settings["subjects"][template_key], fallback_body
+        path = Path(settings["templates"][template_key]).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"Word template not found: {path}")
+        return settings["subjects"][template_key], document_text(path)
+
     def compose_student_awards(self):
+        fallback = "Dear {student_name},\n\n{award_message}\n\nYou have qualified for the {award} Community Service Award with {total_hours} service hours.\n\nCSA Team"
+        try:
+            subject, body = self._award_document_content("grade", fallback)
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Word template", str(error))
+            return
         self._open_email_composer(
-            "Student Award Email Composer", self._student_email_rows(), "recipient_email",
-            "CSA award result for {student_name}",
-            "Dear {student_name},\n\n{award_message}\n\nYou have qualified for the {award} Community Service Award with {total_hours} service hours.\n\nCSA Team",
+            "Grades 9-11 Award Email Composer",
+            self._student_email_rows(underclassmen_only=True), "recipient_email", subject, body,
         )
 
     def compose_senior_awards(self):
+        fallback = "Dear {student_name},\n\nYou are invited to attend the Senior Awards Program to receive your {award} Service Pin. The program will take place on {event_date} at {event_time} in {event_location}.\n\nWe look forward to seeing you and your family.\n\nVery truly yours,\nJeffrey A. Freeman\nPrincipal\nMontclair High School"
+        try:
+            subject, body = self._award_document_content("senior", fallback)
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Word template", str(error))
+            return
         self._open_email_composer(
-            "Senior Award Email Composer", self._student_email_rows(seniors_only=True), "recipient_email",
-            "Senior Community Service Award for {student_name}",
-            "Dear {student_name},\n\n{award_message}\n\nThis message recognizes your Community Service Award as a senior. Your recorded award is {award}, with {total_hours} service hours.\n\nCSA Team",
+            "Senior Service Pin Invitation Composer",
+            self._student_email_rows(seniors_only=True, template_key="senior"), "recipient_email", subject, body,
+        )
+
+    def compose_senior_mhs_awards(self):
+        fallback = "Dear {student_name} and family,\n\nCongratulations on your award. The MHS Awards Night will take place on {event_date} at {event_time} in {event_location}.\n\n{rsvp_instructions}\n{rsvp_url}\n\nVery truly yours,\nJeffrey A. Freeman\nPrincipal\nMontclair High School"
+        try:
+            subject, body = self._award_document_content("mhs_senior", fallback)
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Word template", str(error))
+            return
+        self._open_email_composer(
+            "Senior MHS Awards Night Invitation Composer",
+            self._student_email_rows(seniors_only=True, template_key="mhs_senior"),
+            "recipient_email", subject, body,
         )
 
     def export_awards(self):
@@ -1424,18 +1816,11 @@ class CSADashboard(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Export pin history CSV", "csa_pin_history.csv", "CSV (*.csv)")
         if not path:
             return
+        headers, rows = pin_history_matrix(self._students())
         with open(path, "w", newline="", encoding="utf-8-sig") as file:
             writer = csv.writer(file)
-            writer.writerow(["Email", "Student ID", "Student Name", "Grade", "Academic Year", "Pin Awarded", "Year Hours", "Owl Write-up", "Requested"])
-            for student in self._students():
-                hours_by_year = defaultdict(float)
-                for submission in student.submissions:
-                    hours_by_year[submission.school_year] += submission.hours_submitted
-                for pin in student.pin_history:
-                    writer.writerow([student.email, student.student_id or "", student.full_name, student.grade_level or "",
-                                     pin.academic_year, pin.pin_awarded, hours_by_year[pin.academic_year],
-                                     "Received" if pin.owl_writeup else "Pending" if pin.pin_awarded == "Owl" else "-",
-                                     "Yes" if pin.owl_requested else "No"])
+            writer.writerow(headers)
+            writer.writerows(rows)
         self.status.setText(f"Exported pin history CSV: {path}")
 
     def closeEvent(self, event):

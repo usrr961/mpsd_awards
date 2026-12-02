@@ -98,6 +98,9 @@ Windows:
 7. Import completed counselor form responses.
 8. Export student awards, counselor data, Owl rubric results, or pin history.
 9. Use the **Email Center** for SMTP delivery or mail-merge exports.
+10. Use **Document Settings** to edit invitation parameters and choose whether award emails use the supplied Word templates. Word templates are enabled by default; their source files can be opened from that tab.
+
+Award email actions use the Word source templates in `data/`: `GradeInvite_Template.docx` for grades 9-11, `SeniorInvite_Template.docx` for senior Service Pin invitations, and `MHS Awards Invite_Template.docx` for the separate senior MHS Awards Night invitation. The **Create Awards Names DOCX** action fills the names-only `CSA Pre-Built Text_Template.docx`; it creates a downloadable file and does not send it.
 
 ## Data Files
 
@@ -115,6 +118,7 @@ Expected columns include:
 
 ```text
 Email
+Parent Email
 Student ID
 Full Name
 Grade Level
@@ -126,11 +130,34 @@ Owl Rubric Score
 ### Service Hours
 
 ```text
+Timestamp
 Email
 School Year
 Hours Submitted
 File Upload URL
 ```
+
+`Email` and `Hours Submitted` are required. Hours imports always use the current academic year; `Timestamp` and `School Year` are ignored, and `File Upload URL` is stored when present.
+
+### 2027 Pin History
+
+The Tab 1 import button also accepts the student-per-row pin-history export:
+
+```text
+Data Yr
+Student ID
+First
+Last
+Name
+Grade 09 Pin
+Grade 10 Pin
+Grade 11 Pin
+Grade 12 Pin
+Count Years
+Class Of
+```
+
+The importer uses `Student ID`, each grade's Pin column, and `Class Of` to record awards by academic year. It skips blank and `Hour<Req` pin cells.
 
 ### Counselor Responses
 

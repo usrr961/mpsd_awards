@@ -19,6 +19,13 @@ def active_graduation_years(as_of: Optional[date] = None) -> list[int]:
     return [senior_year + offset for offset in range(4)]
 
 
+def current_academic_year(as_of: Optional[date] = None) -> str:
+    """Return the current academic year using a July 1 rollover."""
+    today = as_of or date.today()
+    start_year = today.year if today.month >= 7 else today.year - 1
+    return f"{start_year}-{start_year + 1}"
+
+
 def _rows_from_file(path: Any) -> Iterable[dict[str, Any]]:
     path = Path(path)
     if path.suffix.lower() == ".csv":
@@ -45,6 +52,20 @@ def _value(row: dict[str, Any], *names: str) -> str:
         if value is not None and str(value).strip():
             return str(value).strip()
     return ""
+
+
+def is_student_award_history_file(path: Any) -> bool:
+    """Identify the student-per-row annual pin history export format."""
+    rows = iter(_rows_from_file(path))
+    try:
+        headers = {
+            re.sub(r"[^a-z0-9]", "", str(key).lower())
+            for key in next(rows).keys()
+        }
+    except StopIteration:
+        return False
+    required = {"studentid", "classof"} | {f"grade{grade:02d}pin" for grade in range(9, 13)}
+    return required.issubset(headers)
 
 
 def import_student_directory(path: Any, session=None) -> int:
@@ -169,12 +190,12 @@ def import_form_responses(path: Any, session=None) -> int:
     owns_session = session is None
     session = session or SessionLocal()
     imported = 0
+    school_year = current_academic_year()
     try:
         for row in _rows_from_file(path):
             email = _value(row, "email", "email address").lower()
-            school_year = _value(row, "school year", "academic year")
             hours_text = _value(row, "hours", "hours submitted", "service hours")
-            if not email or not school_year or not hours_text:
+            if not email or not hours_text:
                 continue
             try:
                 hours = float(hours_text)
@@ -188,6 +209,70 @@ def import_form_responses(path: Any, session=None) -> int:
             session.add(Submission(student_id=student.id, school_year=school_year, hours_submitted=hours,
                                    file_upload_url=_value(row, "file upload url", "file upload")))
             imported += 1
+        if owns_session:
+            session.commit()
+        return imported
+    except Exception:
+        if owns_session:
+            session.rollback()
+        raise
+    finally:
+        if owns_session:
+            session.close()
+
+
+def import_student_award_history(path: Any, session=None) -> int:
+    """Import grade-specific pin awards from a student-per-row history export."""
+    if not is_student_award_history_file(path):
+        raise ValueError("File does not contain the expected student award-history columns")
+    owns_session = session is None
+    session = session or SessionLocal()
+    imported = 0
+    try:
+        students = session.query(Student).all()
+        by_id = {student.student_id: student for student in students if student.student_id}
+        by_normalized_id = {}
+        for student in students:
+            if student.student_id:
+                by_normalized_id.setdefault(student.student_id.lstrip("0"), []).append(student)
+
+        for row in _rows_from_file(path):
+            student_id = _value(row, "student id")
+            student = by_id.get(student_id)
+            if student is None:
+                candidates = by_normalized_id.get(student_id.lstrip("0"), [])
+                if len(candidates) == 1:
+                    student = candidates[0]
+            if student is None:
+                continue
+            try:
+                class_year = int(float(_value(row, "class of")))
+            except ValueError:
+                continue
+            for grade in range(9, 13):
+                award = _value(row, f"grade {grade:02d} pin")
+                if not award or award.casefold() == "hour<req":
+                    continue
+                start_year = class_year - (13 - grade)
+                academic_year = f"{start_year}-{start_year + 1}"
+                existing_award = (session.query(PinHistory)
+                                  .filter_by(student_id=student.id, academic_year=academic_year,
+                                             pin_awarded=award)
+                                  .first())
+                if existing_award:
+                    continue
+                conflicting_award = (session.query(PinHistory)
+                                     .filter_by(student_id=student.id, academic_year=academic_year)
+                                     .filter(PinHistory.pin_awarded != "Owl")
+                                     .first())
+                if conflicting_award and award != "Owl":
+                    raise ValueError(
+                        f"Conflicting pin history for {student.student_id} in {academic_year}: "
+                        f"{conflicting_award.pin_awarded} vs {award}"
+                    )
+                session.add(PinHistory(student_id=student.id, academic_year=academic_year,
+                                       pin_awarded=award))
+                imported += 1
         if owns_session:
             session.commit()
         return imported
