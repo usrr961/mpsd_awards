@@ -24,7 +24,6 @@ CLIENT_ID = "73a746c2-ac02-40bf-871e-ff983e5338ca"
 TENANT_ID = "ddf2e44e-d46c-4efc-bcce-918aad948461"
 AUTHORITY = f"https://login.microsoftonline.com/{TENANT_ID}"
 SCOPES = ["Mail.Send"]
-LOGIN_HINT = "rnasir27@montclairps.org"
 SEND_MAIL_URL = "https://graph.microsoft.com/v1.0/me/sendMail"
 WORD_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024
