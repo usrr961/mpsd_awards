@@ -4,20 +4,23 @@ import csv
 import json
 import math
 import re
+import tempfile
+import uuid
 from copy import deepcopy
 from collections import Counter, defaultdict
+from datetime import datetime
 from pathlib import Path
 
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from openpyxl import Workbook
-from PyQt6.QtCore import QTimer, QUrl, Qt
+from PyQt6.QtCore import QThread, QTimer, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QColor
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
-    QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPushButton, QPlainTextEdit, QSpinBox, QSplitter, QTabWidget,
+    QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+    QMessageBox, QProgressBar, QPushButton, QPlainTextEdit, QSpinBox, QSplitter, QTabWidget,
     QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget, QDialogButtonBox,
 )
 from PyQt6.QtGui import QDesktopServices
@@ -25,11 +28,15 @@ from sqlalchemy.orm import selectinload
 
 from award_engine import AWARD_ORDER, calculate_awards
 from config import (AWARD_MESSAGE_FILE, DASHBOARD_DEFAULT_HEIGHT, DASHBOARD_DEFAULT_WIDTH,
+                    DASHBOARD_MINIMUM_WIDTH,
                     EXPORT_DIRECTORY, FILE_PRODUCER, FILE_PUBLISHER, OWL_TOP_PERCENTAGE,
                     SMTP_PASSWORD, SMTP_PORT,
                     SMTP_SERVER, SMTP_TIMEOUT, SMTP_USE_SSL, SMTP_USE_TLS, SENDER_EMAIL,
                     SMTP_USERNAME, WEB_RESOURCES_FILE)
-from database import AwardOverride, PinHistory, SessionLocal, Student, Submission
+from database import (
+    AwardOverride, PinHistory, SessionLocal, Student, Submission,
+    export_database_backup, restore_database_backup,
+)
 from document_templates import (
     DOCUMENT_PARAMETER_KEYS, document_text,
     load_document_settings, save_document_settings,
@@ -37,9 +44,13 @@ from document_templates import (
 from email_dispatcher import (build_counselor_google_form_url, generate_counselor_token,
                               send_email, test_smtp_connection)
 from importer import (
-    active_graduation_years, import_counselor_form_responses, import_form_responses,
+    active_graduation_years, current_academic_year, import_counselor_form_responses, import_form_responses,
     import_student_award_history, import_student_directory, is_student_award_history_file,
     rollover_students,
+)
+from mailsend import (
+    acquire_interactive_token, plain_text_to_html, render_word_invitation, send_graph_email,
+    send_word_invitation, word_attachment_name,
 )
 from web_server import LANPortal, local_ip_addresses
 
@@ -119,6 +130,66 @@ class CollapsibleSection(QWidget):
     def _toggle_content(self, expanded):
         self.content.setVisible(expanded)
         self.toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+
+
+class SMTPSettingsDialog(QDialog):
+    def __init__(self, parent, settings):
+        super().__init__(parent)
+        self.setWindowTitle("SMTP Account Settings")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.server = QLineEdit(settings["server"])
+        self.port = QSpinBox()
+        self.port.setRange(1, 65535)
+        self.port.setValue(int(settings["port"]))
+        self.username = QLineEdit(settings["username"])
+        self.password = QLineEdit(settings["password"])
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.from_email = QLineEdit(settings["from_email"])
+        self.timeout = QSpinBox()
+        self.timeout.setRange(1, 300)
+        self.timeout.setValue(int(settings["timeout"]))
+        self.use_tls = QCheckBox("Use STARTTLS")
+        self.use_tls.setChecked(settings["use_tls"])
+        self.use_ssl = QCheckBox("Use SSL")
+        self.use_ssl.setChecked(settings["use_ssl"])
+        form.addRow("SMTP server", self.server)
+        form.addRow("SMTP port", self.port)
+        form.addRow("Username", self.username)
+        form.addRow("Password", self.password)
+        form.addRow("From address", self.from_email)
+        form.addRow("Timeout (seconds)", self.timeout)
+        security = QHBoxLayout()
+        security.addWidget(self.use_tls)
+        security.addWidget(self.use_ssl)
+        security.addStretch()
+        form.addRow("Security", security)
+        layout.addLayout(form)
+        actions = QHBoxLayout()
+        test = QPushButton("Test SMTP Connection")
+        test.clicked.connect(lambda _checked=False: parent.test_smtp(self.smtp_settings(), self))
+        actions.addWidget(test)
+        actions.addStretch()
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        actions.addWidget(buttons)
+        layout.addLayout(actions)
+
+    def smtp_settings(self):
+        return {
+            "server": self.server.text().strip(),
+            "port": self.port.value(),
+            "username": self.username.text().strip(),
+            "password": self.password.text(),
+            "from_email": self.from_email.text().strip(),
+            "use_tls": self.use_tls.isChecked(),
+            "use_ssl": self.use_ssl.isChecked(),
+            "timeout": self.timeout.value(),
+        }
 
 
 class EmailComposerDialog(QDialog):
@@ -220,6 +291,206 @@ class EmailComposerDialog(QDialog):
             self.accept()
 
 
+class GraphMailSendWorker(QThread):
+    authentication_status = pyqtSignal(str)
+    progress = pyqtSignal(int, int, str)
+    completed = pyqtSignal(int, int, str)
+
+    def __init__(self, rows, template_path, subject_template, invitation_label, body_template="", parent=None):
+        super().__init__(parent)
+        self.rows = rows
+        self.template_path = template_path
+        self.subject_template = subject_template
+        self.invitation_label = invitation_label
+        self.body_template = body_template
+
+    def run(self):
+        sent = 0
+        failures = []
+        try:
+            self.authentication_status.emit("Checking Microsoft sign-in; a browser will open if needed...")
+            access_token = acquire_interactive_token()
+        except Exception as error:
+            self.completed.emit(0, len(self.rows), f"Microsoft sign-in failed: {error}")
+            return
+
+        for index, row in enumerate(self.rows, start=1):
+            name = row.get("student_name") or row.get("recipient_email") or "Student"
+            try:
+                subject = EmailComposerDialog._render(self.subject_template, row)
+                if self.template_path:
+                    document_bytes = render_word_invitation(self.template_path, row)
+                    send_word_invitation(
+                        access_token,
+                        str(row["recipient_email"]).strip(),
+                        str(row.get("parent_email") or "").strip(),
+                        subject,
+                        name,
+                        word_attachment_name(name, row.get("student_id", "")),
+                        document_bytes,
+                    )
+                else:
+                    body = EmailComposerDialog._render(self.body_template, row)
+                    send_graph_email(
+                        access_token,
+                        str(row["recipient_email"]).strip(),
+                        str(row.get("parent_email") or "").strip(),
+                        subject,
+                        plain_text_to_html(body),
+                    )
+                sent += 1
+                message = f"Sent: {name} <{row['recipient_email']}>"
+            except Exception as error:
+                message = f"Failed: {name} <{row.get('recipient_email', '')}>: {error}"
+                failures.append(message)
+            self.progress.emit(index, len(self.rows), message)
+
+        summary = f"{self.invitation_label}: {sent} of {len(self.rows)} emails sent."
+        if failures:
+            summary += "\n\n" + "\n".join(failures[:10])
+            if len(failures) > 10:
+                summary += f"\n...and {len(failures) - 10} more failures."
+        self.completed.emit(sent, len(self.rows), summary)
+
+
+class GraphSendDialog(QDialog):
+    def __init__(self, parent, rows, subject_template, invitation_label, template_path=None, body_template=""):
+        super().__init__(parent)
+        self.setWindowTitle(f"Preview and send: {invitation_label}")
+        self.resize(760, 650)
+        self.rows = rows
+        self.subject_template = subject_template
+        self.invitation_label = invitation_label
+        self.template_path = template_path
+        self.body_template = body_template
+        self.send_rows = []
+        self.send_mode = ""
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.preview_recipient = QComboBox()
+        self.preview_recipient.addItems([
+            f"{row.get('student_name') or row.get('recipient_email')} <{row.get('recipient_email', '')}>"
+            for row in rows
+        ])
+        self.to_address = QLineEdit(str(rows[0].get("recipient_email", "")))
+        self.parent_address = QLineEdit(str(rows[0].get("parent_email", "") or ""))
+        self.parent_address.setReadOnly(True)
+        self.cc_parent = QCheckBox("CC parent email where available")
+        self.cc_parent.setChecked(False)
+        self.subject_preview = QLineEdit()
+        self.subject_preview.setReadOnly(True)
+        form.addRow("Preview student", self.preview_recipient)
+        form.addRow("To address for test", self.to_address)
+        form.addRow("Parent email", self.parent_address)
+        form.addRow("CC parent on send", self.cc_parent)
+        form.addRow("Subject preview", self.subject_preview)
+        layout.addLayout(form)
+
+        preview_group = QGroupBox("Individualized email preview")
+        preview_layout = QVBoxLayout(preview_group)
+        self.email_preview = QPlainTextEdit()
+        self.email_preview.setReadOnly(True)
+        preview_layout.addWidget(self.email_preview)
+        layout.addWidget(preview_group, 1)
+
+        buttons = QDialogButtonBox()
+        self.open_word_button = buttons.addButton(
+            "Open Full Word Preview", QDialogButtonBox.ButtonRole.ActionRole
+        )
+        self.test_send_button = buttons.addButton(
+            "Send Test to Address", QDialogButtonBox.ButtonRole.ActionRole
+        )
+        self.send_all_button = buttons.addButton(
+            f"Send All ({len(rows)})", QDialogButtonBox.ButtonRole.AcceptRole
+        )
+        cancel = buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        self.open_word_button.setEnabled(template_path is not None)
+        self.open_word_button.clicked.connect(self.open_word_preview)
+        self.test_send_button.clicked.connect(self.send_test)
+        self.send_all_button.clicked.connect(self.send_all)
+        cancel.clicked.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.preview_recipient.currentIndexChanged.connect(self.change_preview_recipient)
+        self.cc_parent.toggled.connect(self.update_preview)
+        self.to_address.textChanged.connect(self.update_preview)
+        self.update_preview()
+
+    def selected_row(self):
+        return self.rows[self.preview_recipient.currentIndex()]
+
+    def change_preview_recipient(self):
+        self.to_address.setText(str(self.selected_row().get("recipient_email", "")))
+        self.update_preview()
+
+    def update_preview(self):
+        row = self.selected_row()
+        self.parent_address.setText(str(row.get("parent_email", "") or ""))
+        subject = EmailComposerDialog._render(self.subject_template, row)
+        self.subject_preview.setText(subject)
+        recipient = self.to_address.text().strip()
+        parent = str(row.get("parent_email", "") or "").strip() if self.cc_parent.isChecked() else ""
+        if self.template_path:
+            letter = EmailComposerDialog._render(document_text(self.template_path), row)
+            body = letter
+        else:
+            body = EmailComposerDialog._render(self.body_template, row)
+        self.email_preview.setPlainText(
+            f"To: {recipient}\nCC: {parent or 'None'}\nSubject: {subject}\n\n{body}"
+        )
+
+    def _prepared_rows(self, is_test):
+        if is_test:
+            address = self.to_address.text().strip()
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", address):
+                QMessageBox.warning(self, "Invalid test address", "Enter a valid To email address for the test message.")
+                return None
+            source = self.selected_row()
+            rows = [dict(source, recipient_email=address)]
+        else:
+            rows = [dict(row) for row in self.rows]
+        for row in rows:
+            if "@" not in str(row.get("recipient_email", "")):
+                QMessageBox.warning(self, "Invalid recipient", "Every To address must be a valid email address.")
+                return None
+            if not self.cc_parent.isChecked():
+                row["parent_email"] = ""
+        return rows
+
+    def send_test(self):
+        rows = self._prepared_rows(is_test=True)
+        if rows is None:
+            return
+        self.send_rows = rows
+        self.send_mode = "test"
+        self.accept()
+
+    def send_all(self):
+        rows = self._prepared_rows(is_test=False)
+        if rows is None:
+            return
+        self.send_rows = rows
+        self.send_mode = "all"
+        self.accept()
+
+    def open_word_preview(self):
+        if self.template_path is None:
+            return
+        row = self.selected_row()
+        try:
+            document_bytes = render_word_invitation(self.template_path, row)
+            preview_directory = Path(tempfile.gettempdir()) / "csa_graph_word_previews"
+            preview_directory.mkdir(parents=True, exist_ok=True)
+            filename = word_attachment_name(row.get("student_name", "Student"), row.get("student_id", ""))
+            preview_path = preview_directory / f"{uuid.uuid4().hex}_{filename}"
+            preview_path.write_bytes(document_bytes)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(preview_path.resolve()))):
+                raise OSError(f"Could not open Word preview: {preview_path}")
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Word preview failed", str(error))
+
+
 class CSADashboard(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -227,12 +498,17 @@ class CSADashboard(QMainWindow):
         self.summaries = []
         self.rubric_percentage = float(OWL_TOP_PERCENTAGE)
         self.document_settings = load_document_settings()
+        self._document_settings_save_timer = QTimer(self)
+        self._document_settings_save_timer.setSingleShot(True)
+        self._document_settings_save_timer.setInterval(500)
+        self._document_settings_save_timer.timeout.connect(self._persist_document_settings)
         self._launch_size_applied = False
         self.portal = LANPortal()
         self._build_ui()
         available_height = QApplication.primaryScreen().availableGeometry().height()
         self._launch_height = min(DASHBOARD_DEFAULT_HEIGHT, max(300, available_height - 40))
         self.setMinimumHeight(self._launch_height)
+        self.setMinimumWidth(DASHBOARD_MINIMUM_WIDTH)
         self.resize(DASHBOARD_DEFAULT_WIDTH, self._launch_height)
         self.refresh_all()
         self._sync_timer = QTimer(self)
@@ -522,27 +798,64 @@ class CSADashboard(QMainWindow):
     def _imports_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        actions = QGroupBox("Import and Rollover Actions")
-        grid = QGridLayout(actions)
-        grid.addWidget(self._button("Import Hours / 2027 Pin History", self.import_hours), 0, 0)
-        grid.addWidget(self._button("Import Student Roster", self.import_roster), 0, 1)
-        grid.addWidget(self._button("Import Counselor Responses", self.import_counselor), 0, 2)
-        grid.addWidget(self._button("Run School-Year Rollover", self.rollover), 1, 0)
-        grid.addWidget(QLabel("Active graduation years: " + ", ".join(map(str, active_graduation_years()))), 1, 1, 1, 2)
-        layout.addWidget(actions)
-        expected = QGroupBox("CSV Templates and Expected Columns")
-        text = QPlainTextEdit()
-        text.setReadOnly(True)
-        text.setPlainText(
-            "Templates are in the data folder.\n\n"
-            "Hours import: Email, School Year (ignored), Hours Submitted, File Upload URL\n"
-            "2027 pin history: Student ID, Grade 09-12 Pin, Class Of\n"
-            "Roster import: Email, Student ID, Full Name, Grade Level, Counselor Email, Graduation Year, Owl Rubric Score\n"
-            "Counselor responses: Timestamp, Username, Student ID, Student Name, Owl Pin Blurb, JWT (DO NOT EDIT), Confirm\n\n"
-            "Rollover advances active students one grade, graduates grade 12, and appends new roster students."
+        imports = QGroupBox("Import data")
+        import_layout = QGridLayout(imports)
+        import_layout.addWidget(self._button("Service Hours / Pin History", self.import_hours), 0, 0)
+        import_layout.addWidget(self._button("Student Roster", self.import_roster), 0, 1)
+        import_layout.addWidget(self._button("Counselor Form Responses", self.import_counselor), 0, 2)
+        import_layout.addWidget(QLabel("Files: CSV, XLSX, or XLSM. Roster requires Email; Parent Email is optional."), 1, 0, 1, 3)
+        layout.addWidget(imports)
+
+        rollover = QGroupBox("School-year rollover")
+        rollover_layout = QHBoxLayout(rollover)
+        rollover_button = self._button("Run Rollover", self.rollover)
+        rollover_layout.addWidget(rollover_button)
+        years = QLabel("Active graduation years: " + ", ".join(map(str, active_graduation_years())))
+        rollover_layout.addWidget(years, 1)
+        layout.addWidget(rollover)
+
+        backup_group = QGroupBox("Full database backup")
+        backup_layout = QVBoxLayout(backup_group)
+        backup_note = QLabel("Export or restore the complete local dataset, including students, hours, pin history, and award overrides.")
+        backup_note.setWordWrap(True)
+        backup_layout.addWidget(backup_note)
+        backup_buttons = QHBoxLayout()
+        backup_buttons.addWidget(self._button("Export Full Backup", self.export_full_backup))
+        backup_buttons.addWidget(self._button("Import Backup", self.import_full_backup))
+        backup_buttons.addStretch()
+        backup_layout.addLayout(backup_buttons)
+        layout.addWidget(backup_group)
+
+        resource_group = QGroupBox("Student data sources")
+        resource_layout = QHBoxLayout(resource_group)
+        resources = {}
+        try:
+            resources = json.loads(Path(WEB_RESOURCES_FILE).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+        source_links = (
+            ("Open Student Hours Form", resources.get("Student Hours Form", "https://docs.google.com/forms/d/e/1FAIpQLSf-JrcwMXfD18MzPoMpum1yuOflc2dr4Kt30f7zj-_7fXHCpw/viewform?usp=dialog")),
+            ("Open Student Data Google Sheet", resources.get("Google Sheet", "https://docs.google.com/spreadsheets/d/1QqvtbFZAvZf2HWrLOggJQt6xNI_hBJuO5mM6B8dEukQ/edit?gid=171911340#gid=171911340")),
         )
-        box = QVBoxLayout(expected)
-        box.addWidget(text)
+        for label, url in source_links:
+            link = QLabel(f"<a href='{url}'>{label}</a>")
+            link.setOpenExternalLinks(False)
+            link.linkActivated.connect(lambda clicked_url: QDesktopServices.openUrl(QUrl(clicked_url)))
+            resource_layout.addWidget(link)
+        resource_layout.addStretch()
+        layout.addWidget(resource_group)
+
+        expected = QGroupBox("Accepted columns")
+        expected_text = QLabel(
+            "Roster: Email, Student ID, Full Name, Grade Level, Counselor Email, Graduation Year, Owl Rubric Score; "
+            "Parent Email is optional and may be omitted for older roster files.\n"
+            "Hours: Email, School Year (ignored), Hours Submitted, File Upload URL.\n"
+            "Pin history: Student ID, Grade 09-12 Pin, Class Of.\n"
+            "Counselor responses: Timestamp, Username, Student ID, Student Name, Owl Pin Blurb, JWT (DO NOT EDIT), Confirm."
+        )
+        expected_text.setWordWrap(True)
+        expected_layout = QVBoxLayout(expected)
+        expected_layout.addWidget(expected_text)
         layout.addWidget(expected)
         layout.addStretch()
         return tab
@@ -586,6 +899,7 @@ class CSADashboard(QMainWindow):
         self.student_table = self._table(["Select", "Email", "Student ID", "Full Name", "Grade", "4-Year Hours", "Award", "Standard Override", "Owl Override", "Counselor Write-up"])
         self.student_table.itemChanged.connect(self._overview_selection_changed)
         self.student_table.cellDoubleClicked.connect(self.show_student_detail)
+        self.student_table.setToolTip("Double-click a student to edit contact emails, total hours, and award override.")
         layout.addWidget(self.student_table)
         return tab
 
@@ -685,7 +999,8 @@ class CSADashboard(QMainWindow):
         layout.addWidget(self.stats_label)
         self.rubric_table = self._table(["Score", "Student ID", "Student Name", "Grade", "Total Hours", "Award This Year", "Keep Current", *AWARD_ORDER, "Owl"])
         self.rubric_table.itemChanged.connect(self._rubric_selection_changed)
-        self.rubric_table.cellClicked.connect(self._stats_cell_clicked)
+        self.rubric_table.cellDoubleClicked.connect(self.show_student_detail)
+        self.rubric_table.setToolTip("Double-click a student to edit contact emails, total hours, and award override.")
         layout.addWidget(self.rubric_table)
         message_group = CollapsibleSection("Award Message", expanded=True)
         message_layout = QVBoxLayout(message_group.content)
@@ -700,48 +1015,18 @@ class CSADashboard(QMainWindow):
     def _email_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        settings_group = QGroupBox("SMTP account")
-        form = QGridLayout(settings_group)
-        self.smtp_server = QLineEdit(SMTP_SERVER)
-        self.smtp_port = QSpinBox()
-        self.smtp_port.setRange(1, 65535)
-        self.smtp_port.setValue(SMTP_PORT)
-        self.smtp_username = QLineEdit(SMTP_USERNAME)
-        self.smtp_password = QLineEdit(SMTP_PASSWORD)
-        self.smtp_password.setEchoMode(QLineEdit.EchoMode.Password)
-        self.smtp_from = QLineEdit(SENDER_EMAIL)
-        self.smtp_timeout = QSpinBox()
-        self.smtp_timeout.setRange(1, 300)
-        self.smtp_timeout.setValue(SMTP_TIMEOUT)
+        self.smtp_account = {
+            "server": SMTP_SERVER,
+            "port": SMTP_PORT,
+            "username": SMTP_USERNAME,
+            "password": SMTP_PASSWORD,
+            "from_email": SENDER_EMAIL,
+            "use_tls": SMTP_USE_TLS,
+            "use_ssl": SMTP_USE_SSL,
+            "timeout": SMTP_TIMEOUT,
+        }
         self.file_producer = QLineEdit(FILE_PRODUCER)
         self.file_publisher = QLineEdit(FILE_PUBLISHER)
-        self.smtp_tls = QCheckBox("Use STARTTLS")
-        self.smtp_tls.setChecked(SMTP_USE_TLS)
-        self.smtp_ssl = QCheckBox("Use SSL")
-        self.smtp_ssl.setChecked(SMTP_USE_SSL)
-        for row, left_label, left_field, right_label, right_field in (
-            (0, "SMTP server", self.smtp_server, "SMTP port", self.smtp_port),
-            (1, "Username", self.smtp_username, "Password", self.smtp_password),
-            (2, "From address", self.smtp_from, "Timeout (seconds)", self.smtp_timeout),
-            (3, "File producer", self.file_producer, "File publisher", self.file_publisher),
-        ):
-            form.addWidget(QLabel(left_label), row, 0)
-            form.addWidget(left_field, row, 1)
-            form.addWidget(QLabel(right_label), row, 2)
-            form.addWidget(right_field, row, 3)
-        security = QHBoxLayout()
-        security.addWidget(self.smtp_tls)
-        security.addWidget(self.smtp_ssl)
-        security.addStretch()
-        form.addWidget(QLabel("Security"), 4, 0)
-        form.addLayout(security, 4, 1, 1, 3)
-        form.setColumnStretch(1, 1)
-        form.setColumnStretch(3, 1)
-        settings_buttons = QHBoxLayout()
-        settings_buttons.addWidget(self._button("Test SMTP Connection", self.test_smtp))
-        settings_buttons.addStretch()
-        layout.addWidget(settings_group)
-        layout.addLayout(settings_buttons)
         actions = QGridLayout()
         send_group = QGroupBox("Send award invitations")
         send_layout = QGridLayout(send_group)
@@ -749,15 +1034,45 @@ class CSADashboard(QMainWindow):
         send_layout.addWidget(self._button("Grades 9-11 Awards", self.compose_student_awards), 0, 1)
         send_layout.addWidget(self._button("Senior Service Pins", self.compose_senior_awards), 1, 0)
         send_layout.addWidget(self._button("Senior MHS Awards Night", self.compose_senior_mhs_awards), 1, 1)
+        send_layout.addWidget(self._button("SMTP Account Settings", self.open_smtp_settings), 2, 0, 1, 2)
         files_group = QGroupBox("Create files")
         files_layout = QGridLayout(files_group)
         files_layout.addWidget(self._button("Counselor Word + Excel", self.export_counselor_mail_merge), 0, 0)
         files_layout.addWidget(self._button("Student Word + Excel", self.export_student_mail_merge), 0, 1)
         files_layout.addWidget(self._button("Senior Word + Excel", self.export_senior_mail_merge), 1, 0)
         files_layout.addWidget(self._button("Awards Names DOCX", self.export_awards_names_docx), 1, 1)
+        files_layout.addWidget(QLabel("File producer"), 2, 0)
+        files_layout.addWidget(self.file_producer, 2, 1)
+        files_layout.addWidget(QLabel("File publisher"), 3, 0)
+        files_layout.addWidget(self.file_publisher, 3, 1)
         actions.addWidget(send_group, 0, 0)
         actions.addWidget(files_group, 0, 1)
         layout.addLayout(actions)
+
+        graph_group = QGroupBox("Microsoft 365 Graph: send Word invitations")
+        graph_layout = QVBoxLayout(graph_group)
+        graph_description = QLabel("")
+        graph_description.setWordWrap(True)
+        graph_layout.addWidget(graph_description)
+        graph_buttons = QHBoxLayout()
+        self.graph_grade_button = self._button("Grades 9-11 Word Letters", self.send_graph_grade_awards)
+        self.graph_senior_button = self._button("Senior Service Pin Word Letters", self.send_graph_senior_awards)
+        self.graph_mhs_button = self._button("Senior MHS Awards Word Letters", self.send_graph_mhs_awards)
+        self.graph_counselor_button = self._button("Counselor Owl Requests", self.send_graph_counselor_requests)
+        self.graph_send_buttons = [
+            self.graph_grade_button, self.graph_senior_button, self.graph_mhs_button, self.graph_counselor_button,
+        ]
+        for button in self.graph_send_buttons:
+            graph_buttons.addWidget(button)
+        graph_layout.addLayout(graph_buttons)
+        self.graph_send_progress = QProgressBar()
+        self.graph_send_progress.setRange(0, 1)
+        self.graph_send_progress.setValue(0)
+        self.graph_send_status = QLabel("Not connected")
+        self.graph_send_status.setWordWrap(True)
+        graph_layout.addWidget(self.graph_send_progress)
+        graph_layout.addWidget(self.graph_send_status)
+        layout.addWidget(graph_group)
         layout.addStretch()
         return tab
 
@@ -807,6 +1122,7 @@ class CSADashboard(QMainWindow):
         }
         for key, label in param_labels.items():
             field = QLineEdit(self.document_settings["params"][key])
+            field.textChanged.connect(self._schedule_document_settings_save)
             params_form.addRow(label, field)
             self.document_param_fields[key] = field
         columns.addWidget(params_group, 0, 1)
@@ -820,8 +1136,12 @@ class CSADashboard(QMainWindow):
         for key, label in (("grade", "Grades 9-11"), ("senior", "Senior Service Pin"),
                            ("mhs_senior", "Senior MHS Awards")):
             field = QLineEdit(self.document_settings["subjects"][key])
+            field.textChanged.connect(self._schedule_document_settings_save)
             subjects_form.addRow(label, field)
             self.document_subject_fields[key] = field
+        self.use_word_templates.toggled.connect(self._schedule_document_settings_save)
+        for field in self.document_template_paths.values():
+            field.textChanged.connect(self._schedule_document_settings_save)
         bottom = QHBoxLayout()
         bottom.addWidget(subjects_group, 1)
         bottom.addWidget(self._button("Save Document Settings", self.save_document_settings_ui))
@@ -842,13 +1162,23 @@ class CSADashboard(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
     def save_document_settings_ui(self):
-        self.document_settings = self._current_document_settings()
-        try:
-            save_document_settings(self.document_settings)
-        except OSError as error:
-            QMessageBox.critical(self, "Document settings", str(error))
+        self._document_settings_save_timer.stop()
+        self._persist_document_settings()
+
+    def _schedule_document_settings_save(self, *_):
+        self._document_settings_save_timer.start()
+
+    def _persist_document_settings(self):
+        if not hasattr(self, "document_param_fields"):
             return
-        self.status.setText("Document template settings saved")
+        settings = self._current_document_settings()
+        try:
+            save_document_settings(settings)
+        except OSError as error:
+            self.status.setText(f"Document settings could not be saved: {error}")
+            return
+        self.document_settings = settings
+        self.status.setText("Document settings saved")
 
     def _current_document_settings(self):
         return {
@@ -922,6 +1252,7 @@ class CSADashboard(QMainWindow):
                       "Received" if self._writeup(student) else ("Pending" if award == "Owl" else "-")]
             for col, value in enumerate(values):
                 self.student_table.setItem(row, col, QTableWidgetItem(str(value)))
+            self.student_table.item(row, 1).setData(Qt.ItemDataRole.UserRole, student.id)
             select = self.student_table.item(row, 0)
             select.setFlags(select.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             select.setCheckState(Qt.CheckState.Unchecked)
@@ -986,18 +1317,36 @@ class CSADashboard(QMainWindow):
         return [summary for summary in self.summaries if summary["current_pin"] == "Owl" and summary["student"].status == "ACTIVE"]
 
     def show_student_detail(self, row, _column):
-        email = self.student_table.item(row, 1).text()
-        summary = next((item for item in self.summaries if item["student"].email == email), None)
+        table = self.sender()
+        if table is self.rubric_table:
+            student_id = self.rubric_table.item(row, 1).data(Qt.ItemDataRole.UserRole)
+            summary = next((item for item in self.summaries if item["student"].id == student_id), None)
+        else:
+            student_id = self.student_table.item(row, 1).data(Qt.ItemDataRole.UserRole)
+            summary = next((item for item in self.summaries if item["student"].id == student_id), None)
         if summary is None:
             return
         student = summary["student"]
         dialog = QDialog(self)
-        dialog.setWindowTitle("Student Overview")
+        dialog.setWindowTitle("Edit Student")
         dialog.setMinimumWidth(560)
         layout = QVBoxLayout(dialog)
         layout.addWidget(QLabel(f"<b>{student.full_name}</b> | {student.email}"))
         layout.addWidget(QLabel(f"ID: {student.student_id or '-'} | Grade: {student.grade_level or '-'} | Status: {student.status}"))
-        layout.addWidget(QLabel(f"Cumulative hours: {summary['total_hours']:.1f} | Calculated/current award: {summary['award_label'] or 'None'}"))
+        form = QFormLayout()
+        student_email = QLineEdit(student.email)
+        parent_email = QLineEdit(student.parent_email or "")
+        total_hours = QDoubleSpinBox()
+        total_hours.setRange(0, 1000000)
+        total_hours.setDecimals(2)
+        total_hours.setSingleStep(1)
+        total_hours.setValue(summary["total_hours"])
+        form.addRow("Student email", student_email)
+        form.addRow("Parent email", parent_email)
+        form.addRow("Total service hours", total_hours)
+        layout.addLayout(form)
+        award_label = QLabel(f"Calculated/current award: {summary['award_label'] or 'None'}")
+        layout.addWidget(award_label)
         layout.addWidget(QLabel("Award override"))
         standard = QComboBox()
         standard.addItem("Calculated/Reset", "")
@@ -1011,12 +1360,54 @@ class CSADashboard(QMainWindow):
         layout.addWidget(standard)
         layout.addWidget(owl)
 
-        def save_override():
+        def save_student_changes():
+            updated_email = student_email.text().strip().lower()
+            if not updated_email or "@" not in updated_email:
+                QMessageBox.warning(dialog, "Invalid email", "Enter a valid student email address.")
+                return
             session = SessionLocal()
             try:
-                stored = session.query(Student).filter_by(email=email).one_or_none()
+                stored = session.query(Student).filter_by(id=student_id).one_or_none()
                 if stored is None:
                     return
+                duplicate = session.query(Student).filter(
+                    Student.email == updated_email, Student.id != stored.id
+                ).one_or_none()
+                if duplicate is not None:
+                    QMessageBox.warning(dialog, "Email already in use", "Another student already has this email address.")
+                    return
+                hours_changed = abs(float(total_hours.value()) - summary["total_hours"]) > 0.000001
+                stored.email = updated_email
+                stored.parent_email = parent_email.text().strip() or None
+                if hours_changed:
+                    target_hours = float(total_hours.value())
+                    remaining_hours = target_hours
+                    submissions = (session.query(Submission)
+                                   .filter_by(student_id=stored.id)
+                                   .order_by(Submission.school_year.desc(), Submission.id.desc())
+                                   .all())
+                    for submission in submissions:
+                        if remaining_hours <= 0:
+                            submission.hours_submitted = 0
+                            continue
+                        if submission.hours_submitted > remaining_hours:
+                            submission.hours_submitted = remaining_hours
+                            remaining_hours = 0
+                        else:
+                            remaining_hours -= submission.hours_submitted
+                    if remaining_hours > 0:
+                        session.add(Submission(
+                            student_id=stored.id,
+                            school_year=current_academic_year(),
+                            hours_submitted=remaining_hours,
+                            file_upload_url="Manually adjusted total hours",
+                        ))
+                    current_year = current_academic_year()
+                    if current_year:
+                        (session.query(PinHistory)
+                         .filter_by(student_id=stored.id, academic_year=current_year)
+                         .filter(PinHistory.pin_awarded != "Owl")
+                         .delete(synchronize_session=False))
                 chosen_standard = standard.currentData()
                 chosen_owl = owl.isChecked()
                 override = session.query(AwardOverride).filter_by(student_id=stored.id).first()
@@ -1036,7 +1427,12 @@ class CSADashboard(QMainWindow):
                     stored.admin_award_override = None
                     stored.owl_override = True if chosen_owl else None
                     stored.owl_selected = chosen_owl
+                calculate_awards(session)
                 session.commit()
+            except Exception as error:
+                session.rollback()
+                QMessageBox.critical(dialog, "Student update failed", str(error))
+                return
             finally:
                 session.close()
             dialog.accept()
@@ -1044,7 +1440,7 @@ class CSADashboard(QMainWindow):
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Close)
-        buttons.accepted.connect(save_override)
+        buttons.accepted.connect(save_student_changes)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         dialog.exec()
@@ -1116,6 +1512,7 @@ class CSADashboard(QMainWindow):
                       f"{summary['total_hours']:.1f}", award or "None", ""] + ["" for _ in AWARD_ORDER] + [""]
             self._add_row(self.rubric_table, values)
             row = self.rubric_table.rowCount() - 1
+            self.rubric_table.item(row, 1).setData(Qt.ItemDataRole.UserRole, student.id)
             keep = self.rubric_table.item(row, 6)
             keep.setFlags(keep.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             keep.setCheckState(Qt.CheckState.Checked if not has_override else Qt.CheckState.Unchecked)
@@ -1291,6 +1688,48 @@ class CSADashboard(QMainWindow):
         if path:
             self._run_import(import_student_directory, path, "roster records")
 
+    def export_full_backup(self):
+        default_path = Path.home() / "Documents" / f"CSA_backup_{datetime.now():%Y%m%d_%H%M%S}.sqlite3"
+        if not default_path.parent.exists():
+            default_path = Path.home() / f"CSA_backup_{datetime.now():%Y%m%d_%H%M%S}.sqlite3"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export full CSA database backup", str(default_path), "SQLite Database (*.sqlite3 *.db)"
+        )
+        if not path:
+            return
+        destination = Path(path)
+        if not destination.suffix:
+            destination = destination.with_suffix(".sqlite3")
+        try:
+            backup_path = export_database_backup(destination)
+        except Exception as error:
+            QMessageBox.critical(self, "Backup export failed", str(error))
+            return
+        self.status.setText(f"Full database backup exported: {backup_path}")
+        QMessageBox.information(self, "Backup exported", f"Full CSA database backup saved to:\n{backup_path}")
+
+    def import_full_backup(self):
+        path = self._choose_file("Select a CSA database backup", "SQLite Database (*.sqlite3 *.db *.sqlite)")
+        if not path:
+            return
+        answer = QMessageBox.warning(
+            self,
+            "Replace local database",
+            "Importing this backup replaces all current local data, including students, hours, pin history, and overrides. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            restore_database_backup(path)
+        except Exception as error:
+            QMessageBox.critical(self, "Backup import failed", str(error))
+            return
+        self.refresh_all()
+        self.status.setText(f"Full database backup restored: {path}")
+        QMessageBox.information(self, "Backup imported", "The local database has been replaced with the selected backup.")
+
     def import_counselor(self):
         path = self._choose_file("Import counselor Google Form responses", "CSV/XLSX (*.csv *.xlsx *.xlsm)")
         if path:
@@ -1337,16 +1776,121 @@ class CSADashboard(QMainWindow):
         self.status.setText(f"Award message saved: {path}")
 
     def _smtp_settings(self):
-        return {
-            "server": self.smtp_server.text().strip(),
-            "port": self.smtp_port.value(),
-            "username": self.smtp_username.text().strip(),
-            "password": self.smtp_password.text(),
-            "from_email": self.smtp_from.text().strip(),
-            "use_tls": self.smtp_tls.isChecked(),
-            "use_ssl": self.smtp_ssl.isChecked(),
-            "timeout": self.smtp_timeout.value(),
-        }
+        return dict(self.smtp_account)
+
+    def open_smtp_settings(self):
+        dialog = SMTPSettingsDialog(self, self.smtp_account)
+        if dialog.exec():
+            self.smtp_account = dialog.smtp_settings()
+
+    def send_graph_grade_awards(self):
+        self._start_graph_award_send("grade", "Grades 9-11 Service Awards", underclassmen_only=True)
+
+    def send_graph_senior_awards(self):
+        self._start_graph_award_send("senior", "Senior Service Pin Invitations", seniors_only=True)
+
+    def send_graph_mhs_awards(self):
+        self._start_graph_award_send("mhs_senior", "Senior MHS Awards Night Invitations", seniors_only=True)
+
+    def send_graph_counselor_requests(self):
+        rows = self._mail_merge_counselor_rows()
+        if not rows:
+            QMessageBox.information(self, "No recipients", "There are no active Owl recipients with counselor email addresses.")
+            return
+        self._start_graph_message_send(
+            rows,
+            "CSA Owl Pin write-up for {student_name}",
+            "Counselor Owl Requests",
+            body_template=(
+                "Dear Counselor,\n\n{student_name} has earned an Owl Pin. Please submit a one-paragraph "
+                "write-up here:\n{google_form_url}\n\nThank you,\nCSA Team"
+            ),
+        )
+
+    def _start_graph_award_send(self, template_key, invitation_label, seniors_only=False, underclassmen_only=False):
+        settings = self._current_document_settings() if hasattr(self, "document_param_fields") else self.document_settings
+        template_path = Path(settings["templates"][template_key]).expanduser()
+        if not template_path.is_file():
+            QMessageBox.critical(self, "Word template", f"Word template not found:\n{template_path}")
+            return
+        rows = self._student_email_rows(
+            seniors_only=seniors_only,
+            underclassmen_only=underclassmen_only,
+            template_key=template_key,
+        )
+        if not rows:
+            QMessageBox.information(self, "No recipients", "There are no active award recipients for this invitation.")
+            return
+        if any("@" not in str(row.get("recipient_email", "")) for row in rows):
+            QMessageBox.warning(self, "Invalid recipient", "Every selected student must have a valid email address.")
+            return
+        try:
+            template_tokens = set(re.findall(r"\{([^{}]+)\}", document_text(template_path)))
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Word template", str(error))
+            return
+        missing_parameters = sorted(
+            key for key in template_tokens & set(DOCUMENT_PARAMETER_KEYS)
+            if any(not str(row.get(key, "")).strip() for row in rows)
+        )
+        if missing_parameters:
+            QMessageBox.warning(
+                self,
+                "Invitation details missing",
+                "Complete these fields in Document Settings before sending: " + ", ".join(missing_parameters),
+            )
+            return
+        self._start_graph_message_send(
+            rows, settings["subjects"][template_key], invitation_label, template_path=template_path
+        )
+
+    def _start_graph_message_send(self, rows, subject_template, invitation_label, template_path=None, body_template=""):
+        dialog = GraphSendDialog(
+            self, rows, subject_template, invitation_label,
+            template_path=template_path, body_template=body_template,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        send_rows = dialog.send_rows
+        if not send_rows:
+            return
+        self._set_graph_send_running(True)
+        self.graph_send_progress.setRange(0, len(send_rows))
+        self.graph_send_progress.setValue(0)
+        self.graph_send_status.setText("Starting Microsoft sign-in...")
+        self.graph_mail_worker = GraphMailSendWorker(
+            send_rows, template_path, subject_template, invitation_label, body_template, self
+        )
+        self.graph_mail_worker.authentication_status.connect(self._set_graph_auth_status)
+        self.graph_mail_worker.progress.connect(self._update_graph_send_progress)
+        self.graph_mail_worker.completed.connect(self._finish_graph_send)
+        self.graph_mail_worker.finished.connect(self._release_graph_worker)
+        self.graph_mail_worker.start()
+
+    def _set_graph_send_running(self, running):
+        for button in self.graph_send_buttons:
+            button.setEnabled(not running)
+
+    def _set_graph_auth_status(self, message):
+        self.graph_send_status.setText(message)
+
+    def _update_graph_send_progress(self, current, total, message):
+        self.graph_send_progress.setRange(0, max(total, 1))
+        self.graph_send_progress.setValue(current)
+        self.graph_send_status.setText(message)
+
+    def _finish_graph_send(self, sent, total, summary):
+        self._set_graph_send_running(False)
+        self.graph_send_progress.setRange(0, max(total, 1))
+        self.graph_send_progress.setValue(sent)
+        self.graph_send_status.setText(summary)
+        if sent == total:
+            QMessageBox.information(self, "Microsoft Graph send complete", summary)
+        else:
+            QMessageBox.warning(self, "Microsoft Graph send finished", summary)
+
+    def _release_graph_worker(self):
+        self.graph_mail_worker = None
 
     @staticmethod
     def _merge_field_runs(field_name, source_run=None):
@@ -1644,6 +2188,7 @@ class CSADashboard(QMainWindow):
                 "recipient_email": student.counselor_email,
                 "student_name": student.full_name,
                 "student_id": student.student_id or "",
+                "parent_email": student.parent_email or "",
                 "grade": student.grade_level or "",
                 "service_pin": "Owl",
                 "google_form_url": build_counselor_google_form_url(student, token),
@@ -1653,24 +2198,27 @@ class CSADashboard(QMainWindow):
             })
         return rows
 
-    def test_smtp(self):
-        if self.smtp_tls.isChecked() and self.smtp_ssl.isChecked():
-            QMessageBox.warning(self, "SMTP security", "Choose STARTTLS or SSL, not both.")
+    def test_smtp(self, settings=None, parent=None):
+        settings = settings or self._smtp_settings()
+        parent = parent or self
+        if settings["use_tls"] and settings["use_ssl"]:
+            QMessageBox.warning(parent, "SMTP security", "Choose STARTTLS or SSL, not both.")
             return
         try:
-            test_smtp_connection(self._smtp_settings())
-            QMessageBox.information(self, "SMTP connection", "SMTP connection and authentication succeeded.")
+            test_smtp_connection(settings)
+            QMessageBox.information(parent, "SMTP connection", "SMTP connection and authentication succeeded.")
         except Exception as error:
-            QMessageBox.critical(self, "SMTP connection failed", str(error))
+            QMessageBox.critical(parent, "SMTP connection failed", str(error))
 
     def _open_email_composer(self, title, rows, recipient_field, subject, body):
         if not rows:
             QMessageBox.information(self, "No recipients", "There are no matching recipients for this email preset.")
             return
-        if self.smtp_tls.isChecked() and self.smtp_ssl.isChecked():
+        settings = self._smtp_settings()
+        if settings["use_tls"] and settings["use_ssl"]:
             QMessageBox.warning(self, "SMTP security", "Choose STARTTLS or SSL, not both.")
             return
-        dialog = EmailComposerDialog(self, title, rows, recipient_field, subject, body, self._smtp_settings())
+        dialog = EmailComposerDialog(self, title, rows, recipient_field, subject, body, settings)
         dialog.exec()
 
     def compose_counselor(self):
@@ -1824,6 +2372,17 @@ class CSADashboard(QMainWindow):
         self.status.setText(f"Exported pin history CSV: {path}")
 
     def closeEvent(self, event):
+        worker = getattr(self, "graph_mail_worker", None)
+        if worker is not None and worker.isRunning():
+            QMessageBox.warning(
+                self,
+                "Microsoft Graph send in progress",
+                "Wait for the current invitation send to finish before closing the app.",
+            )
+            event.ignore()
+            return
+        self._document_settings_save_timer.stop()
+        self._persist_document_settings()
         if self.portal.server:
             self.portal.stop()
         super().closeEvent(event)

@@ -1,0 +1,26 @@
+{
+  "use_word_templates": true,
+  "templates": {
+    "grade": "/Users/rnasir27/Desktop/CSA/data/GradeInvite_Template.docx",
+    "senior": "/Users/rnasir27/Desktop/CSA/data/SeniorInvite_Template.docx",
+    "mhs_senior": "/Users/rnasir27/Desktop/CSA/data/MHS Awards Invite_Template.docx",
+    "names": "/Users/rnasir27/Desktop/CSA/data/CSA Pre-Built Text_Template.docx"
+  },
+  "subjects": {
+    "grade": "Community Service Award for {student_name}",
+    "senior": "Senior Service Pin Invitation for {student_name}",
+    "mhs_senior": "MHS Awards Night Invitation for {student_name}"
+  },
+  "params": {
+    "letter_date": "Dec 3",
+    "event_date": "Dec 4",
+    "event_year": "2027",
+    "event_time": "10:00 PM",
+    "event_location": "MHS Auditorium",
+    "rsvp_url": "a",
+    "rsvp_instructions": "a",
+    "pickup_start_date": "12/2 2:ooPM",
+    "pickup_end_date": "12/1 1:00PM",
+    "pickup_location": "MHS LGI"
+  }
+}

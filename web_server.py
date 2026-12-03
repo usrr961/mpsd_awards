@@ -15,7 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from award_engine import AWARD_ORDER, calculate_awards
-from database import AwardOverride, SessionLocal, Student
+from database import AwardOverride, PinHistory, SessionLocal, Student, Submission
+from importer import current_academic_year
 
 
 def local_ip_addresses():
@@ -178,6 +179,32 @@ class LANPortal:
                         self._json(500, {"error": str(exc)})
                     return
 
+                if path == "/api/hours":
+                    actor = self._actor()
+                    if not actor:
+                        self._json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in required"})
+                        return
+                    student_id = str(body.get("student_id", "")).strip()
+                    try:
+                        total_hours = float(body.get("total_hours"))
+                    except (TypeError, ValueError):
+                        self._json(HTTPStatus.BAD_REQUEST, {"error": "Total hours must be a number"})
+                        return
+                    if not student_id:
+                        self._json(HTTPStatus.BAD_REQUEST, {"error": "Student required"})
+                        return
+                    if not math.isfinite(total_hours) or total_hours < 0:
+                        self._json(HTTPStatus.BAD_REQUEST, {"error": "Total hours must be finite and at least zero"})
+                        return
+                    try:
+                        result = owner.set_total_hours(student_id, total_hours, actor)
+                        self._json(200, result)
+                    except LookupError:
+                        self._json(404, {"error": "Student not found"})
+                    except Exception as exc:
+                        self._json(500, {"error": str(exc)})
+                    return
+
                 if path == "/api/batch_override":
                     actor = self._actor()
                     if not actor:
@@ -333,6 +360,62 @@ class LANPortal:
             finally:
                 session.close()
 
+    def set_total_hours(self, student_id, total_hours, actor):
+        """Set a student's cumulative recorded hours and recalculate awards."""
+        with self.lock:
+            session = SessionLocal()
+            try:
+                student = session.query(Student).filter(
+                    (Student.id == int(student_id))
+                    if student_id.isdigit()
+                    else (Student.student_id == student_id)
+                ).one_or_none()
+                if student is None:
+                    raise LookupError(student_id)
+                submissions = (session.query(Submission)
+                               .filter_by(student_id=student.id)
+                               .order_by(Submission.school_year.desc(), Submission.id.desc())
+                               .all())
+                previous_hours = sum(row.hours_submitted for row in submissions)
+                remaining_hours = total_hours
+                for submission in submissions:
+                    if remaining_hours <= 0:
+                        submission.hours_submitted = 0
+                        continue
+                    if submission.hours_submitted > remaining_hours:
+                        submission.hours_submitted = remaining_hours
+                        remaining_hours = 0
+                    else:
+                        remaining_hours -= submission.hours_submitted
+                if remaining_hours > 0:
+                    session.add(Submission(
+                        student_id=student.id,
+                        school_year=current_academic_year(),
+                        hours_submitted=remaining_hours,
+                        file_upload_url="Manually adjusted total hours",
+                    ))
+                current_year = current_academic_year()
+                (session.query(PinHistory)
+                 .filter_by(student_id=student.id, academic_year=current_year)
+                 .filter(PinHistory.pin_awarded != "Owl")
+                 .delete(synchronize_session=False))
+                session.expire(student, ["submissions", "pin_history", "award_override"])
+                summaries = calculate_awards(session)
+                session.commit()
+                summary = next(item for item in summaries if item["student"].id == student.id)
+                action = f"set total hours from {previous_hours:.1f} to {total_hours:.1f}"
+                self.activity.insert(0, {"time": int(time.time()), "actor": actor,
+                                         "student": student.full_name, "action": action})
+                del self.activity[100:]
+                return {"ok": True, "student": student.full_name,
+                        "hours": round(summary["total_hours"], 1),
+                        "award": summary["award_label"] or "None"}
+            except Exception:
+                session.rollback()
+                raise
+            finally:
+                session.close()
+
     def set_batch_override(self, student_ids, standard, owl_mode, actor):
         count = 0
         for raw_id in student_ids:
@@ -454,3 +537,15 @@ document.querySelector('#loginForm').addEventListener('submit',async e=>{e.preve
 document.querySelector('#aboutButton').addEventListener('click',()=>document.querySelector('#aboutDialog').showModal());
 session().then(load);timer=setInterval(load,2000);
 </script></body></html>'''
+
+HTML_PAGE = HTML_PAGE.replace(
+    '<td>${s.hours.toFixed(1)}</td>',
+    '<td><input data-hour-edit id="hours-${s.id}" type="number" min="0" step="0.1" value="${s.hours.toFixed(1)}" aria-label="Total hours for ${escapeHtml(s.name)}"><button type="button" onclick="saveHours(${s.id})">Save</button></td>',
+).replace(
+    'rows=d.students;render();await activity()',
+    "rows=d.students;if(!document.activeElement?.matches('[data-hour-edit]'))render();await activity()",
+).replace(
+    'function selectedIds(){',
+    """async function saveHours(id){const input=document.querySelector('#hours-'+id),value=Number(input.value);if(!Number.isFinite(value)||value<0){document.querySelector('#saveStatus').textContent='Enter a non-negative total number of hours.';return}try{document.querySelector('#saveStatus').textContent='Saving hours…';const result=await api('/api/hours',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({student_id:id,total_hours:value})});document.querySelector('#saveStatus').textContent=`Saved ${result.hours.toFixed(1)} hours for ${result.student}; recalculated award: ${result.award}.`;input.blur();await load()}catch(e){document.querySelector('#saveStatus').textContent=e.message}}
+function selectedIds(){""",
+)

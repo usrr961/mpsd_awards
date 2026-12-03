@@ -1,10 +1,14 @@
 """Shared SQLAlchemy models and session helpers for the CSA application."""
 
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
+from sqlalchemy.engine import make_url
 
 from config import DATABASE_URL
 
@@ -75,6 +79,59 @@ class AwardOverride(Base):
 
 engine = create_engine(DATABASE_URL, future=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+def _database_path(path=None) -> Path:
+    if path is not None:
+        return Path(path).expanduser().resolve()
+    url = make_url(DATABASE_URL)
+    if url.get_backend_name() != "sqlite" or not url.database or url.database == ":memory:":
+        raise ValueError("Full database backups require a file-based SQLite database.")
+    return Path(url.database).expanduser().resolve()
+
+
+def export_database_backup(destination, database_path=None) -> Path:
+    """Write a transaction-consistent copy of the complete SQLite database."""
+    source_path = _database_path(database_path)
+    destination_path = Path(destination).expanduser().resolve()
+    if source_path == destination_path:
+        raise ValueError("Choose a backup file separate from the active database.")
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Database file not found: {source_path}")
+    destination_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(source_path)) as source, closing(sqlite3.connect(destination_path)) as backup:
+        source.backup(backup)
+        backup.commit()
+    return destination_path
+
+
+def restore_database_backup(source, database_path=None) -> Path:
+    """Replace the local database with a validated SQLite backup."""
+    source_path = Path(source).expanduser().resolve()
+    destination_path = _database_path(database_path)
+    if source_path == destination_path:
+        raise ValueError("The selected backup is the active database file.")
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Backup file not found: {source_path}")
+    try:
+        with closing(sqlite3.connect(source_path)) as backup:
+            integrity = backup.execute("PRAGMA quick_check").fetchone()
+            tables = {row[0] for row in backup.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            required_tables = {"students", "submissions", "pin_history", "award_overrides"}
+            if integrity != ("ok",) or not required_tables.issubset(tables):
+                raise ValueError("The selected file is not a valid CSA database backup.")
+            destination_path.parent.mkdir(parents=True, exist_ok=True)
+            is_active_database = database_path is None
+            if is_active_database:
+                engine.dispose()
+            with closing(sqlite3.connect(destination_path)) as destination:
+                backup.backup(destination)
+                destination.commit()
+    except sqlite3.DatabaseError as error:
+        raise ValueError("The selected file is not a valid CSA database backup.") from error
+    if database_path is None:
+        init_db()
+    return destination_path
 
 
 def init_db() -> None:

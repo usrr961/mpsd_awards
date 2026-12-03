@@ -99,8 +99,23 @@ Windows:
 8. Export student awards, counselor data, Owl rubric results, or pin history.
 9. Use the **Email Center** for SMTP delivery or mail-merge exports.
 10. Use **Document Settings** to edit invitation parameters and choose whether award emails use the supplied Word templates. Word templates are enabled by default; their source files can be opened from that tab.
+11. Use **Data Imports** to export a full SQLite database backup or restore the application from one. Restoring replaces the current local dataset.
 
 Award email actions use the Word source templates in `data/`: `GradeInvite_Template.docx` for grades 9-11, `SeniorInvite_Template.docx` for senior Service Pin invitations, and `MHS Awards Invite_Template.docx` for the separate senior MHS Awards Night invitation. The **Create Awards Names DOCX** action fills the names-only `CSA Pre-Built Text_Template.docx`; it creates a downloadable file and does not send it.
+
+### Microsoft Graph Word Invitations
+
+The **Email Center** has a separate Microsoft Graph section for sending the configured Grade, Senior Service Pin, or MHS Awards Word invitation. It creates a personalized copy of the `.docx` template, renders normalized letter-body text into the email, and attaches that personalized DOCX unchanged so its original Word layout, fonts, letterhead, images, and signature are preserved. The email body omits the Word letterhead and oversized duplicate signature. The send modal previews each individualized message, opens the exact Word letter for full-fidelity review, allows a test recipient address, and has an explicit checkbox to CC parent email addresses. Counselor Owl requests can also be sent through Graph using the same preview and test-recipient workflow. This sending path is separate from SMTP.
+
+On send, the app checks for a cached Microsoft token and otherwise opens the default browser for interactive sign-in. In the Entra app registration, add `http://localhost` under **Authentication > Mobile and desktop applications** and enable **Allow public client flows** under **Authentication > Advanced settings**. The app reports these steps when Entra returns `AADSTS7000218`. Sign in with an account authorized to send mail in the configured Microsoft tenant. The modal can send the selected student's personalized first letter to the specified test address, or send to all listed recipients; no mail is sent before that choice. Microsoft tenant or administrator consent may be required for the `Mail.Send` permission. Microsoft Graph simple file attachments are limited to 3 MB; the app reports an error if the DOCX exceeds that limit.
+
+In the shared LAN web dashboard, the **Hours** column can be edited per student. Saving a new cumulative total updates their recorded submissions and recalculates the current award; the change is recorded in recent activity.
+
+Install the Python dependencies with:
+
+```bash
+python3 -m pip install -r requirements.txt
+```
 
 ## Data Files
 
@@ -116,6 +131,8 @@ Expected columns include:
 
 ### Roster
 
+`Parent Email` is optional. Existing roster exports without that column remain compatible; when the column is present, its values are imported. A blank or omitted value does not erase a saved parent email.
+
 ```text
 Email
 Parent Email
@@ -126,6 +143,14 @@ Counselor Email
 Graduation Year
 Owl Rubric Score
 ```
+
+For a CSV with the optional parent-email column, use this header row (the column may also be omitted for older roster exports):
+
+```csv
+Email,Parent Email,Student ID,Full Name,Grade Level,Counselor Email,Graduation Year,Owl Rubric Score
+```
+
+The **Data Imports** pane links directly to the Student Hours Form and its Google Sheet. Use **Export Full Backup** to create a complete, transaction-consistent copy of the local database (`.sqlite3`); **Import Backup** validates and restores that file, replacing the current local data.
 
 ### Service Hours
 
