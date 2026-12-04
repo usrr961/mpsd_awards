@@ -43,7 +43,7 @@ def acquire_interactive_token() -> str:
     if not token_result:
         token_result = application.acquire_token_interactive(
             scopes=SCOPES,
-            login_hint=LOGIN_HINT,
+            login_hint="",
         )
     access_token = token_result.get("access_token")
     if not access_token:
