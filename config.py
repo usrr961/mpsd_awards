@@ -42,7 +42,7 @@ SMTP_USE_TLS = os.getenv("CSA_SMTP_USE_TLS", "true").lower() in {"1", "true", "y
 SMTP_USE_SSL = os.getenv("CSA_SMTP_USE_SSL", "false").lower() in {"1", "true", "yes", "on"}
 SMTP_TIMEOUT = int(os.getenv("CSA_SMTP_TIMEOUT", "30"))
 
-EXPORT_DIRECTORY = Path("exports")
+EXPORT_DIRECTORY = BASE_DIRECTORY / "exports"
 FILE_PRODUCER = os.getenv("CSA_FILE_PRODUCER", "Community Service Awards Manager")
 FILE_PUBLISHER = os.getenv("CSA_FILE_PUBLISHER", "Montclair Public Schools")
 DASHBOARD_DEFAULT_WIDTH = int(os.getenv("CSA_DASHBOARD_WIDTH", "1200"))

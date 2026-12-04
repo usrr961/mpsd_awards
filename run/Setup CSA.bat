@@ -54,6 +54,14 @@ if errorlevel 1 (
     exit /b 1
 )
 
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install CSA Shortcut.ps1" -ProjectRoot "%CD%"
+if errorlevel 1 (
+    echo Could not create the CSA Awards Start Menu shortcut.
+    pause
+    exit /b 1
+)
+
 echo CSA setup is complete.
-echo You can now double-click: run\Launch CSA.bat
+echo CSA Awards is available from the Windows Start Menu search.
+echo You can also double-click: run\Launch CSA.bat
 pause

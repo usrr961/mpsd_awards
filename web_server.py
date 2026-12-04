@@ -12,6 +12,7 @@ import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from award_engine import AWARD_ORDER, calculate_awards
@@ -69,14 +70,26 @@ class LANPortal:
                             return False
                 return False
 
+            def _send_bytes(self, status, content_type, data, headers=None):
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(data)))
+                    for name, value in (headers or {}).items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    self.wfile.write(data)
+                except ConnectionError:
+                    return
+
             def _json(self, status, payload):
                 data = json.dumps(payload).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(data)
+                self._send_bytes(
+                    status,
+                    "application/json; charset=utf-8",
+                    data,
+                    {"Cache-Control": "no-store"},
+                )
 
             def _actor(self):
                 cookie = next((part.strip()[5:] for part in self.headers.get("Cookie", "").split(";")
@@ -106,6 +119,17 @@ class LANPortal:
                 path = urlparse(self.path).path
                 if path == "/" or path == "/portal":
                     self._html()
+                elif path == "/favicon.jpg":
+                    logo_path = Path(__file__).resolve().parent / "data" / "logo.jpg"
+                    try:
+                        self._send_bytes(
+                            200,
+                            "image/jpeg",
+                            logo_path.read_bytes(),
+                            {"Cache-Control": "public, max-age=86400"},
+                        )
+                    except OSError:
+                        self._json(HTTPStatus.NOT_FOUND, {"error": "Favicon not found"})
                 elif path == "/api/session":
                     actor = self._actor()
                     self._json(200, {"authenticated": actor is not None, "actor": actor,
@@ -149,11 +173,12 @@ class LANPortal:
                     timestamp = str(int(time.time()))
                     signature = hmac.new(owner.secret, f"{encoded}.{timestamp}".encode(), hashlib.sha256).hexdigest()
                     token = f"{encoded}.{timestamp}.{signature}"
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Set-Cookie", f"csa={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200")
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"ok": True, "actor": name, "token": token}).encode())
+                    self._send_bytes(
+                        200,
+                        "application/json; charset=utf-8",
+                        json.dumps({"ok": True, "actor": name, "token": token}).encode("utf-8"),
+                        {"Set-Cookie": f"csa={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"},
+                    )
                     return
 
                 if path == "/api/override":
@@ -259,12 +284,12 @@ class LANPortal:
 
             def _html(self):
                 page = HTML_PAGE.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(page)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(page)
+                self._send_bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    page,
+                    {"Cache-Control": "no-store"},
+                )
 
         self.server = ThreadingHTTPServer((self.host, self.port), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True,
@@ -294,8 +319,6 @@ class LANPortal:
         with self.lock:
             session = SessionLocal()
             try:
-                calculate_awards(session)
-                session.commit()
                 summaries = calculate_awards(session)
                 rows = []
                 for summary in summaries:
@@ -313,6 +336,7 @@ class LANPortal:
                         "owl_override": bool(summary["admin_owl_override"]),
                         "counselor_writeup": any(p.owl_writeup for p in student.pin_history if p.pin_awarded == "Owl"),
                     })
+                session.commit()
                 return {"students": rows, "updated_at": int(time.time())}
             finally:
                 session.close()
@@ -508,7 +532,7 @@ class LANPortal:
 
 HTML_PAGE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CSA Award Web Portal</title><style>
+<title>CSA Award Web Portal</title><link rel="icon" href="/favicon.jpg" type="image/jpeg"><style>
 body{font-family:system-ui,-apple-system,sans-serif;background:#edf2f6;color:#17202a;margin:0}header{position:relative;background:#183b56;color:white;padding:16px 20px}header h1{margin:0;font-size:22px}.top-about{position:absolute;top:12px;right:16px;background:#315d7c;border:1px solid #9bc1d8!important;padding:8px 14px!important}.wrap{max-width:1100px;margin:auto;padding:16px}.card{background:white;border:1px solid #ccd7df;border-radius:8px;padding:14px;margin-bottom:12px}.toolbar{display:flex;gap:8px;flex-wrap:wrap}.toolbar input,.toolbar select{padding:9px;border:1px solid #abbac5;border-radius:5px}.toolbar input{flex:1;min-width:220px}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px;border-bottom:1px solid #dde4e9;white-space:nowrap}th{background:#eef3f6}tr:hover td{background:#f8fafb}.muted{color:#657681;font-size:13px}.badge{font-weight:700}.override{background:#fff4c7}.controls{display:flex;gap:8px;align-items:center}.controls select{padding:7px}button{border:0;border-radius:5px;background:#2f6f9f;color:white;padding:8px 12px;cursor:pointer}button:hover{background:#4b91c1}.secondary{background:#657681}dialog{border:0;border-radius:8px;padding:20px;width:min(420px,calc(100% - 40px));box-shadow:0 12px 40px #0005}dialog input{width:100%;box-sizing:border-box;padding:10px;margin:7px 0 12px}#loginStatus,#saveStatus{min-height:20px}.activity{max-height:130px;overflow:auto}.activity div{padding:4px 0}@media(max-width:700px){header{padding-right:100px}th:nth-child(2),td:nth-child(2),th:nth-child(5),td:nth-child(5){display:none}.wrap{padding:8px}}
 </style></head><body><header><h1>CSA Award Web Portal</h1><button class="top-about" id="aboutButton" type="button">About</button></header>
 <div class="wrap"><div class="card toolbar"><input id="search" placeholder="Search name, student ID, or email"><select id="grade"><option value="">All grades</option><option>9</option><option>10</option><option>11</option><option>12</option></select><select id="status"><option value="">All statuses</option><option value="ACTIVE">Active</option><option value="GRADUATED">Inactive/Graduated</option></select><select id="award"><option value="">All awards</option><option>First Year</option><option>Bronze</option><option>Silver</option><option>Gold</option><option>Owl</option><option>None</option></select><span id="count" class="muted"></span></div>
@@ -519,11 +543,11 @@ body{font-family:system-ui,-apple-system,sans-serif;background:#edf2f6;color:#17
 <dialog id="login"><form id="loginForm"><h2>Shared administrator sign-in</h2><label for="name">Name shown in activity</label><input id="name" name="name" type="text" autocomplete="name" required><label for="pin">Shared portal password</label><input id="pin" name="pin" type="password" autocomplete="current-password" required><div id="loginStatus" class="muted"></div><button type="submit">Enter portal</button></form></dialog>
 <dialog id="aboutDialog"><h2>MPS CSA Email Blast Manager</h2><p><b>Developer:</b> Rayan Nasir (<a href="https://github.com/usrr961" target="_blank" rel="noopener">@usrr961</a>)</p><p><b>Version:</b> 2.4.0</p><p>Automated utility for managing individualized Community Service Awards communication.</p><form method="dialog"><button>Close</button></form></dialog>
 <script>
-let rows=[],auth=null,timer;
+let rows=[],auth=null,timer,loading=false;
 let sessionToken=sessionStorage.getItem('csa_session_token')||'';
 async function api(path,opt={}){opt=Object.assign({},opt);opt.headers=Object.assign({},opt.headers||{},sessionToken?{'Authorization':'Bearer '+sessionToken}:{}, {'Cache-Control':'no-store'});const r=await fetch(path,opt);const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||'Request failed');return d}
 async function session(){try{const s=await api('/api/session');auth=s;render()}catch(e){}}
-async function load(){try{const d=await api('/api/students');rows=d.students;render();await activity()}catch(e){if(e.message.includes('Sign in')){document.querySelector('#login').showModal()}}}
+async function load(){if(loading)return;loading=true;try{const d=await api('/api/students');rows=d.students;render();await activity()}catch(e){if(e.message.includes('Sign in')){document.querySelector('#login').showModal()}}finally{loading=false}}
 async function activity(){try{const d=await api('/api/activity');const el=document.querySelector('#activity');el.innerHTML=d.activity.length?d.activity.map(x=>`<div>${escapeHtml(x.actor)} · ${escapeHtml(x.action)} · ${escapeHtml(x.student)} · ${new Date(x.time*1000).toLocaleTimeString()}</div>`).join(''):'No changes yet'}catch(e){}}
 function escapeHtml(v){const d=document.createElement('div');d.textContent=v==null?'':v;return d.innerHTML}
 function render(){const q=document.querySelector('#search').value.toLowerCase(),grade=document.querySelector('#grade').value,status=document.querySelector('#status').value,award=document.querySelector('#award').value;const visible=rows.filter(s=>(!q||`${s.name} ${s.student_id} ${s.email}`.toLowerCase().includes(q))&&(!grade||s.grade===grade)&&(!status||s.status===status)&&(!award||s.current_award===award||s.current_award.split(' + ').includes(award)));document.querySelector('#count').textContent=`${visible.length} of ${rows.length} students`;document.querySelector('#rows').innerHTML=visible.map(s=>`<tr class="${s.standard_override||s.owl_override?'override':''}"><td><input class="row-check" type="checkbox" value="${s.id}" aria-label="Select ${escapeHtml(s.name)}"> <b>${escapeHtml(s.name)}</b><br><span class="muted">${escapeHtml(s.email)}</span></td><td>${escapeHtml(s.student_id)}</td><td>${escapeHtml(s.grade)}</td><td>${s.hours.toFixed(1)}</td><td>${escapeHtml(s.status)}</td><td class="badge">${escapeHtml(s.current_award)}</td><td><div class="controls"><select id="std-${s.id}" aria-label="Standard award"><option value="">Calculated</option>${['First Year','Bronze','Silver','Gold'].map(x=>`<option ${s.standard_override===x?'selected':''}>${x}</option>`).join('')}</select><label><input id="owl-${s.id}" type="checkbox" ${s.owl_override?'checked':''}> Owl</label><button onclick="save(${s.id})">Save</button></div></td></tr>`).join('')}

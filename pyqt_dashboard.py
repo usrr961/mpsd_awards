@@ -4,6 +4,7 @@ import csv
 import json
 import math
 import re
+import signal
 import tempfile
 import uuid
 from copy import deepcopy
@@ -16,12 +17,13 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from openpyxl import Workbook
 from PyQt6.QtCore import QItemSelectionModel, QThread, QTimer, QUrl, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QColor
+from PyQt6.QtGui import QAction, QColor, QIcon
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QProgressBar, QPushButton, QPlainTextEdit, QSpinBox, QSplitter, QTabWidget,
-    QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget, QDialogButtonBox,
+    QSystemTrayIcon, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout,
+    QWidget, QDialogButtonBox,
 )
 from PyQt6.QtGui import QDesktopServices
 from sqlalchemy.orm import selectinload
@@ -49,10 +51,13 @@ from importer import (
     rollover_students,
 )
 from mailsend import (
-    acquire_interactive_token, plain_text_to_html, render_word_invitation, send_graph_email,
-    send_word_invitation, word_attachment_name,
+    acquire_interactive_token, get_signed_in_email, plain_text_to_html, render_word_invitation,
+    send_graph_email, sign_out_account, send_word_invitation, word_attachment_name,
 )
 from web_server import LANPortal, local_ip_addresses
+
+
+LOGO_PATH = Path(__file__).resolve().parent / "data" / "logo.jpg"
 
 
 class GradeDialog(QDialog):
@@ -293,6 +298,7 @@ class EmailComposerDialog(QDialog):
 
 class GraphMailSendWorker(QThread):
     authentication_status = pyqtSignal(str)
+    account_authenticated = pyqtSignal(str)
     progress = pyqtSignal(int, int, str)
     completed = pyqtSignal(int, int, str)
 
@@ -310,6 +316,7 @@ class GraphMailSendWorker(QThread):
         try:
             self.authentication_status.emit("Checking Microsoft sign-in; a browser will open if needed...")
             access_token = acquire_interactive_token()
+            self.account_authenticated.emit(get_signed_in_email() or "")
         except Exception as error:
             self.completed.emit(0, len(self.rows), f"Microsoft sign-in failed: {error}")
             return
@@ -505,6 +512,11 @@ class CSADashboard(QMainWindow):
         self._document_settings_save_timer.timeout.connect(self._persist_document_settings)
         self._launch_size_applied = False
         self.portal = LANPortal()
+        self._last_portal_activity = None
+        self.tray_icon = QSystemTrayIcon(self)
+        self.tray_icon.setIcon(QIcon(str(LOGO_PATH)))
+        self.tray_icon.setToolTip("CSA Management System")
+        self.tray_icon.setVisible(QSystemTrayIcon.isSystemTrayAvailable())
         self._build_ui()
         available_height = QApplication.primaryScreen().availableGeometry().height()
         self._launch_height = min(DASHBOARD_DEFAULT_HEIGHT, max(300, available_height - 40))
@@ -514,8 +526,30 @@ class CSADashboard(QMainWindow):
         self.refresh_all()
         self._sync_timer = QTimer(self)
         self._sync_timer.setInterval(2000)
-        self._sync_timer.timeout.connect(self.refresh_all)
+        self._sync_timer.timeout.connect(self._refresh_background_state)
         self._sync_timer.start()
+
+    def _notify_desktop(self, title, message):
+        if self.tray_icon.isVisible():
+            self.tray_icon.showMessage(
+                title,
+                message,
+                QSystemTrayIcon.MessageIcon.Information,
+                10000,
+            )
+
+    def _refresh_background_state(self):
+        self.refresh_all()
+        if not self.portal.activity:
+            return
+        latest = self.portal.activity[0]
+        signature = (latest["time"], latest["actor"], latest["action"], latest["student"])
+        if signature != self._last_portal_activity:
+            self._last_portal_activity = signature
+            self._notify_desktop(
+                "CSA portal update",
+                f"{latest['actor']}: {latest['action']} ({latest['student']})",
+            )
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1052,7 +1086,7 @@ class CSADashboard(QMainWindow):
         actions.addWidget(files_group, 0, 1)
         layout.addLayout(actions)
 
-        graph_group = QGroupBox("Microsoft 365 Graph: send Word invitations")
+        graph_group = QGroupBox("Word Email Invitations")
         graph_layout = QVBoxLayout(graph_group)
         graph_description = QLabel("")
         graph_description.setWordWrap(True)
@@ -1068,14 +1102,25 @@ class CSADashboard(QMainWindow):
         for button in self.graph_send_buttons:
             graph_buttons.addWidget(button)
         graph_layout.addLayout(graph_buttons)
+        account_row = QHBoxLayout()
+        self.graph_account_email = None
+        self.graph_send_running = False
+        self.graph_account_status = QLabel("Sign in when sending")
+        account_row.addWidget(self.graph_account_status)
+        account_row.addStretch()
+        self.graph_sign_out_button = self._button("Sign out", self._sign_out_graph_account)
+        self.graph_sign_out_button.setVisible(False)
+        account_row.addWidget(self.graph_sign_out_button)
+        graph_layout.addLayout(account_row)
         self.graph_send_progress = QProgressBar()
         self.graph_send_progress.setRange(0, 1)
         self.graph_send_progress.setValue(0)
-        self.graph_send_status = QLabel("Not connected")
+        self.graph_send_status = QLabel("")
         self.graph_send_status.setWordWrap(True)
         graph_layout.addWidget(self.graph_send_progress)
         graph_layout.addWidget(self.graph_send_status)
         layout.addWidget(graph_group)
+        self._refresh_graph_account_status()
         layout.addStretch()
         return tab
 
@@ -1902,14 +1947,43 @@ class CSADashboard(QMainWindow):
             send_rows, template_path, subject_template, invitation_label, body_template, self
         )
         self.graph_mail_worker.authentication_status.connect(self._set_graph_auth_status)
+        self.graph_mail_worker.account_authenticated.connect(self._set_graph_account_email)
         self.graph_mail_worker.progress.connect(self._update_graph_send_progress)
         self.graph_mail_worker.completed.connect(self._finish_graph_send)
         self.graph_mail_worker.finished.connect(self._release_graph_worker)
         self.graph_mail_worker.start()
 
     def _set_graph_send_running(self, running):
+        self.graph_send_running = running
         for button in self.graph_send_buttons:
             button.setEnabled(not running)
+        self.graph_sign_out_button.setEnabled(not running)
+
+    def _set_graph_account_email(self, email):
+        self.graph_account_email = email or None
+        self.graph_account_status.setText(
+            f"Signed in as {self.graph_account_email}" if self.graph_account_email else "Sign in when sending"
+        )
+        self.graph_account_status.setToolTip("")
+        self.graph_sign_out_button.setVisible(bool(self.graph_account_email))
+        self.graph_sign_out_button.setEnabled(not self.graph_send_running)
+
+    def _refresh_graph_account_status(self):
+        try:
+            self._set_graph_account_email(get_signed_in_email())
+        except Exception as error:
+            self.graph_account_email = None
+            self.graph_account_status.setText("Account status unavailable")
+            self.graph_account_status.setToolTip(str(error))
+            self.graph_sign_out_button.setVisible(False)
+
+    def _sign_out_graph_account(self):
+        try:
+            sign_out_account()
+            self._set_graph_account_email(None)
+            self.graph_send_status.clear()
+        except Exception as error:
+            QMessageBox.warning(self, "Microsoft sign-out failed", str(error))
 
     def _set_graph_auth_status(self, message):
         self.graph_send_status.setText(message)
@@ -1921,13 +1995,18 @@ class CSADashboard(QMainWindow):
 
     def _finish_graph_send(self, sent, total, summary):
         self._set_graph_send_running(False)
+        self._refresh_graph_account_status()
         self.graph_send_progress.setRange(0, max(total, 1))
         self.graph_send_progress.setValue(sent)
         self.graph_send_status.setText(summary)
+        self._notify_desktop(
+            "Email sent" if sent == total else "Email send needs attention",
+            summary.splitlines()[0],
+        )
         if sent == total:
-            QMessageBox.information(self, "Microsoft Graph send complete", summary)
+            QMessageBox.information(self, "Email sent", summary)
         else:
-            QMessageBox.warning(self, "Microsoft Graph send finished", summary)
+            QMessageBox.warning(self, "Email send finished", summary)
 
     def _release_graph_worker(self):
         self.graph_mail_worker = None
@@ -2416,7 +2495,7 @@ class CSADashboard(QMainWindow):
         if worker is not None and worker.isRunning():
             QMessageBox.warning(
                 self,
-                "Microsoft Graph send in progress",
+                "Email send in progress",
                 "Wait for the current invitation send to finish before closing the app.",
             )
             event.ignore()
@@ -2510,9 +2589,30 @@ class CSADashboard(QMainWindow):
 
 def run():
     app = QApplication.instance() or QApplication([])
-    window = CSADashboard()
-    window.show()
-    return app.exec()
+    app.setApplicationName("CSA Awards")
+    app.setApplicationDisplayName("CSA Awards")
+    app.setWindowIcon(QIcon(str(LOGO_PATH)))
+    interrupted = False
+    previous_sigint_handler = signal.getsignal(signal.SIGINT)
+
+    def handle_interrupt(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+        app.quit()
+
+    signal.signal(signal.SIGINT, handle_interrupt)
+    try:
+        window = CSADashboard()
+        window.setWindowTitle("CSA Awards")
+        window.setWindowIcon(QIcon(str(LOGO_PATH)))
+        window.show()
+        if interrupted:
+            window.close()
+            return 130
+        exit_code = app.exec()
+        return 130 if interrupted else exit_code
+    finally:
+        signal.signal(signal.SIGINT, previous_sigint_handler)
 
 
 if __name__ == "__main__":

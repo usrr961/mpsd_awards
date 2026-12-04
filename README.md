@@ -37,6 +37,8 @@ Run:
 ./run/"Setup CSA.command"
 ```
 
+Setup installs **CSA Awards.app** in `~/Applications`, where it can be launched directly or found with Spotlight. The `.command` launcher remains available in `run/`. Setup records the project folder so assets and the virtual environment can be found independently of the current working directory; rerun setup after moving the project folder.
+
 Or manually:
 
 ```bash
@@ -51,6 +53,8 @@ Double-click:
 ```text
 run\Setup CSA.bat
 ```
+
+Setup adds **CSA Awards** to the current user's Start Menu search. The `.bat` launcher remains available in `run\`. The shortcut is rooted at the project folder; rerun setup after moving that folder.
 
 Or manually:
 

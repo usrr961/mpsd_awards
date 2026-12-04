@@ -4,11 +4,13 @@ import base64
 import hashlib
 import html
 import io
+import os
 import re
 import secrets
 import zipfile
 from email.message import EmailMessage
 from pathlib import Path
+from typing import Optional
 from xml.etree import ElementTree
 
 import msal
@@ -29,15 +31,66 @@ WORD_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessin
 MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024
 WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 WORD_PROTECTION_SPIN_COUNT = 10000
+TOKEN_CACHE_PATH = Path.home() / ".cache" / "msal_graph_mail_cache.json"
+_token_cache = None
 _public_client_application = None
+
+
+def _get_token_cache() -> msal.SerializableTokenCache:
+    global _token_cache
+    if _token_cache is None:
+        cache = msal.SerializableTokenCache()
+        if TOKEN_CACHE_PATH.exists():
+            cache.deserialize(TOKEN_CACHE_PATH.read_text(encoding="utf-8"))
+        _token_cache = cache
+    return _token_cache
+
+
+def _save_token_cache(cache: msal.SerializableTokenCache) -> None:
+    if not cache.has_state_changed:
+        return
+    TOKEN_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    TOKEN_CACHE_PATH.write_text(cache.serialize(), encoding="utf-8")
+    try:
+        os.chmod(TOKEN_CACHE_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def _get_public_client_application() -> msal.PublicClientApplication:
+    global _public_client_application
+    if _public_client_application is None:
+        _public_client_application = msal.PublicClientApplication(
+            CLIENT_ID,
+            authority=AUTHORITY,
+            token_cache=_get_token_cache(),
+        )
+    return _public_client_application
+
+
+def get_signed_in_email() -> Optional[str]:
+    """Return the email for the first cached Microsoft account, if present."""
+    accounts = _get_public_client_application().get_accounts()
+    return accounts[0].get("username") if accounts else None
+
+
+def sign_out_account() -> Optional[str]:
+    """Remove the first cached Microsoft account and persist the updated cache."""
+    cache = _get_token_cache()
+    application = _get_public_client_application()
+    accounts = application.get_accounts()
+    if not accounts:
+        return None
+    email = accounts[0].get("username")
+    application.remove_account(accounts[0])
+    _save_token_cache(cache)
+    return email
 
 
 def acquire_interactive_token() -> str:
     """Reuse a cached token or sign in through the default browser."""
-    global _public_client_application
-    if _public_client_application is None:
-        _public_client_application = msal.PublicClientApplication(CLIENT_ID, authority=AUTHORITY)
-    application = _public_client_application
+    cache = _get_token_cache()
+    application = _get_public_client_application()
     accounts = application.get_accounts()
     token_result = application.acquire_token_silent(SCOPES, account=accounts[0]) if accounts else None
     if not token_result:
@@ -45,6 +98,7 @@ def acquire_interactive_token() -> str:
             scopes=SCOPES,
             login_hint="",
         )
+    _save_token_cache(cache)
     access_token = token_result.get("access_token")
     if not access_token:
         error = token_result.get("error", "unknown_error")
