@@ -283,6 +283,10 @@ The portal accepts LAN connections only and automatically expires sessions after
 └── run/                    # Setup and launch scripts
 ```
 
+## More Help
+
+See [help1.md](help1.md) for the full workflow, including email, exports, rollover, backups, and the shared portal.
+
 ## License
 
 Copyright © 2026 Rayan Nasir. All rights reserved.

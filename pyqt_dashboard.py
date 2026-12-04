@@ -15,7 +15,7 @@ from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from openpyxl import Workbook
-from PyQt6.QtCore import QThread, QTimer, QUrl, Qt, pyqtSignal
+from PyQt6.QtCore import QItemSelectionModel, QThread, QTimer, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QColor
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
@@ -496,6 +496,7 @@ class CSADashboard(QMainWindow):
         super().__init__()
         self.setWindowTitle("CSA Management System - Montclair Public Schools")
         self.summaries = []
+        self._overview_checked_student_ids = set()
         self.rubric_percentage = float(OWL_TOP_PERCENTAGE)
         self.document_settings = load_document_settings()
         self._document_settings_save_timer = QTimer(self)
@@ -533,7 +534,7 @@ class CSADashboard(QMainWindow):
             QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; font-weight: bold; color: #183b56; }
             QPushButton { background: #2f6f9f; color: white; border: 0; padding: 6px 8px; min-height: 28px; font-size: 11px; border-radius: 3px; }
             QPushButton:hover { background: #4b91c1; }
-            QLineEdit, QPlainTextEdit, QComboBox, QSpinBox { background: white; color: #17202a; border: 1px solid #aebdca; padding: 5px; }
+            QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox { background: white; color: #17202a; border: 1px solid #aebdca; padding: 5px; }
             QTabWidget::pane { border: 1px solid #c8d3dc; background: #eef2f5; }
             QTabBar::tab { background: #d6e0e7; padding: 10px 18px; margin-right: 2px; }
             QTabBar::tab:selected { background: #2f6f9f; color: white; }
@@ -803,7 +804,7 @@ class CSADashboard(QMainWindow):
         import_layout.addWidget(self._button("Service Hours / Pin History", self.import_hours), 0, 0)
         import_layout.addWidget(self._button("Student Roster", self.import_roster), 0, 1)
         import_layout.addWidget(self._button("Counselor Form Responses", self.import_counselor), 0, 2)
-        import_layout.addWidget(QLabel("Files: CSV, XLSX, or XLSM. Roster requires Email; Parent Email is optional."), 1, 0, 1, 3)
+        import_layout.addWidget(QLabel("Use CSV, XLSX, or XLSM. Roster needs Email; optional columns can be left out."), 1, 0, 1, 3)
         layout.addWidget(imports)
 
         rollover = QGroupBox("School-year rollover")
@@ -847,11 +848,10 @@ class CSADashboard(QMainWindow):
 
         expected = QGroupBox("Accepted columns")
         expected_text = QLabel(
-            "Roster: Email, Student ID, Full Name, Grade Level, Counselor Email, Graduation Year, Owl Rubric Score; "
-            "Parent Email is optional and may be omitted for older roster files.\n"
-            "Hours: Email, School Year (ignored), Hours Submitted, File Upload URL.\n"
-            "Pin history: Student ID, Grade 09-12 Pin, Class Of.\n"
-            "Counselor responses: Timestamp, Username, Student ID, Student Name, Owl Pin Blurb, JWT (DO NOT EDIT), Confirm."
+            "Roster: Email required. Optional: Student ID, Full Name, Grade Level, Parent Email, Counselor Email, Graduation Year, Owl Rubric Score.\n"
+            "Hours: Email and Hours Submitted required; File Upload URL optional; School Year is ignored.\n"
+            "Pin history: Student ID, Class Of, and Grade 09-12 Pin columns.\n"
+            "Counselor form: Student ID, Owl Pin Blurb, Confirm (must include Nominate); JWT is optional."
         )
         expected_text.setWordWrap(True)
         expected_layout = QVBoxLayout(expected)
@@ -897,6 +897,7 @@ class CSADashboard(QMainWindow):
         batch_row.addWidget(self._button("Apply to Selected", self.apply_overview_batch))
         layout.addWidget(batch)
         self.student_table = self._table(["Select", "Email", "Student ID", "Full Name", "Grade", "4-Year Hours", "Award", "Standard Override", "Owl Override", "Counselor Write-up"])
+        self.student_table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self.student_table.itemChanged.connect(self._overview_selection_changed)
         self.student_table.cellDoubleClicked.connect(self.show_student_detail)
         self.student_table.setToolTip("Double-click a student to edit contact emails, total hours, and award override.")
@@ -944,6 +945,7 @@ class CSADashboard(QMainWindow):
         top.addWidget(self._button("Import Google Form CSV", self.import_counselor), 1, 2)
         layout.addLayout(top)
         self.counselor_table = self._table(["Student", "Student ID", "Grade", "Counselor Email", "Write-up Status"])
+        self.counselor_table.cellDoubleClicked.connect(self.show_student_detail)
         layout.addWidget(self.counselor_table)
         return tab
 
@@ -998,6 +1000,7 @@ class CSADashboard(QMainWindow):
         self.stats_label = QLabel()
         layout.addWidget(self.stats_label)
         self.rubric_table = self._table(["Score", "Student ID", "Student Name", "Grade", "Total Hours", "Award This Year", "Keep Current", *AWARD_ORDER, "Owl"])
+        self.rubric_table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self.rubric_table.itemChanged.connect(self._rubric_selection_changed)
         self.rubric_table.cellDoubleClicked.connect(self.show_student_detail)
         self.rubric_table.setToolTip("Double-click a student to edit contact emails, total hours, and award override.")
@@ -1200,6 +1203,26 @@ class CSADashboard(QMainWindow):
         table.horizontalHeader().setSectionResizeMode(0, table.horizontalHeader().ResizeMode.Stretch)
         return table
 
+    @staticmethod
+    def _selected_student_ids(table):
+        return {
+            table.item(index.row(), 1).data(Qt.ItemDataRole.UserRole)
+            for index in table.selectionModel().selectedRows()
+            if table.item(index.row(), 1) is not None
+        }
+
+    @staticmethod
+    def _restore_student_selection(table, student_ids):
+        selection_model = table.selectionModel()
+        selection_model.clearSelection()
+        for row in range(table.rowCount()):
+            identity = table.item(row, 1).data(Qt.ItemDataRole.UserRole)
+            if identity in student_ids:
+                selection_model.select(
+                    table.model().index(row, 0),
+                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                )
+
     def refresh_all(self):
         self.summaries = self._load_summaries()
         self.refresh_overview()
@@ -1237,7 +1260,9 @@ class CSADashboard(QMainWindow):
     def refresh_overview(self):
         if not hasattr(self, "student_table"):
             return
+        selected_ids = self._selected_student_ids(self.student_table)
         self.student_table.setRowCount(0)
+        visible_ids = set()
         for summary in self.summaries:
             student = summary["student"]
             award = summary["current_pin"] or "None"
@@ -1253,12 +1278,18 @@ class CSADashboard(QMainWindow):
             for col, value in enumerate(values):
                 self.student_table.setItem(row, col, QTableWidgetItem(str(value)))
             self.student_table.item(row, 1).setData(Qt.ItemDataRole.UserRole, student.id)
+            visible_ids.add(student.id)
             select = self.student_table.item(row, 0)
             select.setFlags(select.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            select.setCheckState(Qt.CheckState.Unchecked)
+            select.setCheckState(
+                Qt.CheckState.Checked if student.id in self._overview_checked_student_ids
+                else Qt.CheckState.Unchecked
+            )
             if award == "Owl" and not self._writeup(student):
                 for col in range(self.student_table.columnCount()):
                     self.student_table.item(row, col).setBackground(QColor("#fff2bf"))
+        self._overview_checked_student_ids.intersection_update(visible_ids)
+        self._restore_student_selection(self.student_table, selected_ids)
         active = sum(summary["student"].status == "ACTIVE" for summary in self.summaries)
         self.status.setText(f"SQLite Connected | Active Students: {active} | Displayed: {self.student_table.rowCount()}")
 
@@ -1295,8 +1326,10 @@ class CSADashboard(QMainWindow):
         self.counselor_table.setRowCount(0)
         for summary in self._owl_candidates():
             student = summary["student"]
+            row = self.counselor_table.rowCount()
             self._add_row(self.counselor_table, [student.full_name, student.student_id or "", student.grade_level or "",
                                                  student.counselor_email or "", "Received" if self._writeup(student) else "Pending"])
+            self.counselor_table.item(row, 1).setData(Qt.ItemDataRole.UserRole, student.id)
 
     def _add_row(self, table, values):
         row = table.rowCount()
@@ -1318,12 +1351,14 @@ class CSADashboard(QMainWindow):
 
     def show_student_detail(self, row, _column):
         table = self.sender()
-        if table is self.rubric_table:
-            student_id = self.rubric_table.item(row, 1).data(Qt.ItemDataRole.UserRole)
-            summary = next((item for item in self.summaries if item["student"].id == student_id), None)
+        if table is self.rubric_table or table is self.counselor_table:
+            identity_item = table.item(row, 1)
         else:
-            student_id = self.student_table.item(row, 1).data(Qt.ItemDataRole.UserRole)
-            summary = next((item for item in self.summaries if item["student"].id == student_id), None)
+            identity_item = self.student_table.item(row, 1)
+        if identity_item is None:
+            return
+        student_id = identity_item.data(Qt.ItemDataRole.UserRole)
+        summary = next((item for item in self.summaries if item["student"].id == student_id), None)
         if summary is None:
             return
         student = summary["student"]
@@ -1336,6 +1371,7 @@ class CSADashboard(QMainWindow):
         form = QFormLayout()
         student_email = QLineEdit(student.email)
         parent_email = QLineEdit(student.parent_email or "")
+        counselor_email = QLineEdit(student.counselor_email or "")
         total_hours = QDoubleSpinBox()
         total_hours.setRange(0, 1000000)
         total_hours.setDecimals(2)
@@ -1343,6 +1379,7 @@ class CSADashboard(QMainWindow):
         total_hours.setValue(summary["total_hours"])
         form.addRow("Student email", student_email)
         form.addRow("Parent email", parent_email)
+        form.addRow("Counselor email", counselor_email)
         form.addRow("Total service hours", total_hours)
         layout.addLayout(form)
         award_label = QLabel(f"Calculated/current award: {summary['award_label'] or 'None'}")
@@ -1379,6 +1416,7 @@ class CSADashboard(QMainWindow):
                 hours_changed = abs(float(total_hours.value()) - summary["total_hours"]) > 0.000001
                 stored.email = updated_email
                 stored.parent_email = parent_email.text().strip() or None
+                stored.counselor_email = counselor_email.text().strip().lower() or None
                 if hours_changed:
                     target_hours = float(total_hours.value())
                     remaining_hours = target_hours
@@ -1494,6 +1532,7 @@ class CSADashboard(QMainWindow):
     def refresh_stats(self):
         if not hasattr(self, "rubric_table"):
             return
+        selected_ids = self._selected_student_ids(self.rubric_table)
         self.summaries = self._load_summaries()
         counts = Counter(self._stats_award(summary) or "None" for summary in self.summaries)
         rows, target, percentage = self._owl_rows()
@@ -1524,6 +1563,7 @@ class CSADashboard(QMainWindow):
                             if option in AWARD_ORDER else summary.get("admin_owl_override", False))
                 cell.setCheckState(Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
         self.rubric_table.blockSignals(False)
+        self._restore_student_selection(self.rubric_table, selected_ids)
 
     def _rubric_selection_changed(self, item):
         if item.column() < 6:
@@ -2392,12 +2432,28 @@ class CSADashboard(QMainWindow):
             return
         self.student_table.blockSignals(True)
         for row in range(self.student_table.rowCount()):
+            student_id = self.student_table.item(row, 1).data(Qt.ItemDataRole.UserRole)
+            if selected:
+                self._overview_checked_student_ids.add(student_id)
+            else:
+                self._overview_checked_student_ids.discard(student_id)
             self.student_table.item(row, 0).setCheckState(
                 Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
         self.student_table.blockSignals(False)
 
-    def _overview_selection_changed(self, _item):
-        return
+    def _overview_selection_changed(self, item):
+        if item.column() != 0:
+            return
+        identity_item = self.student_table.item(item.row(), 1)
+        if identity_item is None:
+            return
+        student_id = identity_item.data(Qt.ItemDataRole.UserRole)
+        if student_id is None:
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self._overview_checked_student_ids.add(student_id)
+        else:
+            self._overview_checked_student_ids.discard(student_id)
 
     def apply_overview_batch(self):
         selected_ids = []
