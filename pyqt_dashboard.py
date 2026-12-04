@@ -21,7 +21,7 @@ from PyQt6.QtGui import QAction, QColor, QIcon
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QProgressBar, QPushButton, QPlainTextEdit, QSpinBox, QSplitter, QTabWidget,
+    QMenu, QMessageBox, QProgressBar, QPushButton, QPlainTextEdit, QSpinBox, QSplitter, QTabWidget,
     QSystemTrayIcon, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout,
     QWidget, QDialogButtonBox,
 )
@@ -516,6 +516,15 @@ class CSADashboard(QMainWindow):
         self.tray_icon = QSystemTrayIcon(self)
         self.tray_icon.setIcon(QIcon(str(LOGO_PATH)))
         self.tray_icon.setToolTip("CSA Management System")
+        self.tray_menu = QMenu(self)
+        self.tray_open_action = self.tray_menu.addAction("Open CSA Awards")
+        self.tray_open_action.triggered.connect(self._show_dashboard)
+        self.tray_about_action = self.tray_menu.addAction("About")
+        self.tray_about_action.triggered.connect(self.show_about)
+        self.tray_menu.addSeparator()
+        self.tray_close_action = self.tray_menu.addAction("Close CSA Awards")
+        self.tray_close_action.triggered.connect(self.close)
+        self.tray_icon.setContextMenu(self.tray_menu)
         self.tray_icon.setVisible(QSystemTrayIcon.isSystemTrayAvailable())
         self._build_ui()
         available_height = QApplication.primaryScreen().availableGeometry().height()
@@ -537,6 +546,11 @@ class CSADashboard(QMainWindow):
                 QSystemTrayIcon.MessageIcon.Information,
                 10000,
             )
+
+    def _show_dashboard(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
     def _refresh_background_state(self):
         self.refresh_all()
