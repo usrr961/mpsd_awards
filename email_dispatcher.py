@@ -2,13 +2,17 @@
 
 import smtplib
 from email.message import EmailMessage
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import jwt
 
 from config import (COUNSELOR_CONFIRMATION, COUNSELOR_FORM_CONFIRM_ENTRY, COUNSELOR_FORM_JWT_ENTRY,
                     COUNSELOR_FORM_STUDENT_ID_ENTRY, COUNSELOR_FORM_STUDENT_NAME_ENTRY,
                     COUNSELOR_GOOGLE_FORM_URL, JWT_SECRET_KEY, SENDER_EMAIL, SMTP_PASSWORD,
+                    MICROSOFT_COUNSELOR_BLURB_FIELD, MICROSOFT_COUNSELOR_BLURB_PROMPT,
+                    MICROSOFT_COUNSELOR_CONFIRM_FIELD, MICROSOFT_COUNSELOR_CONFIRMATION,
+                    MICROSOFT_COUNSELOR_FORM_PREFILL_URL, MICROSOFT_COUNSELOR_JWT_FIELD,
+                    MICROSOFT_COUNSELOR_STUDENT_ID_FIELD, MICROSOFT_COUNSELOR_STUDENT_NAME_FIELD,
                     SMTP_PORT, SMTP_SERVER, SMTP_TIMEOUT, SMTP_USE_SSL, SMTP_USE_TLS, SMTP_USERNAME)
 
 
@@ -71,6 +75,20 @@ def build_counselor_google_form_url(student, token: str) -> str:
             f"&entry.{COUNSELOR_FORM_STUDENT_NAME_ENTRY}={quote(student.full_name or '')}"
             f"&entry.{COUNSELOR_FORM_JWT_ENTRY}={quote(token)}"
             f"&entry.{COUNSELOR_FORM_CONFIRM_ENTRY}={quote(COUNSELOR_CONFIRMATION)}")
+
+
+def build_counselor_microsoft_form_url(student, token: str) -> str:
+    """Create the Microsoft Forms counselor response URL with student fields prefilled."""
+    parsed = urlsplit(MICROSOFT_COUNSELOR_FORM_PREFILL_URL)
+    query = parse_qsl(parsed.query, keep_blank_values=True)
+    query.extend((
+        (MICROSOFT_COUNSELOR_STUDENT_ID_FIELD, student.student_id or ""),
+        (MICROSOFT_COUNSELOR_STUDENT_NAME_FIELD, student.full_name or ""),
+        (MICROSOFT_COUNSELOR_BLURB_FIELD, MICROSOFT_COUNSELOR_BLURB_PROMPT),
+        (MICROSOFT_COUNSELOR_JWT_FIELD, token),
+        (MICROSOFT_COUNSELOR_CONFIRM_FIELD, MICROSOFT_COUNSELOR_CONFIRMATION),
+    ))
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query, quote_via=quote), parsed.fragment))
 
 
 def send_award_result(recipient: str, student_name: str, award: str, dry_run: bool = False) -> None:

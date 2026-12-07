@@ -8,7 +8,7 @@ from typing import Any, Iterable, Optional
 
 import jwt
 
-from config import JWT_SECRET_KEY
+from config import JWT_SECRET_KEY, MICROSOFT_COUNSELOR_BLURB_PROMPT
 from database import PinHistory, SessionLocal, Student, Submission
 
 
@@ -353,17 +353,26 @@ def import_student_award_history(path: Any, session=None) -> int:
 
 def import_counselor_form_responses(path: Any, session=None) -> int:
     """Import Google Form counselor responses using the exported column names."""
+    return import_counselor_form_response_rows(_rows_from_file(path), session=session)
+
+
+def import_counselor_form_response_rows(rows: Iterable[dict[str, Any]], session=None, *, require_token=False) -> int:
+    """Import counselor response rows from a Google or Microsoft Forms export."""
     owns_session = session is None
     session = session or SessionLocal()
     imported = 0
     try:
-        for row in _rows_from_file(path):
+        for row in rows:
             student_id = _value(row, "student id")
             student_name = _value(row, "student name")
             writeup = _value(row, "owl pin blurb")
             token = _value(row, "jwt (do not edit)", "jwt")
             confirmation = _value(row, "confirm").lower()
             if not student_id or not writeup or "nominate" not in confirmation:
+                continue
+            if require_token and not token:
+                continue
+            if require_token and writeup.casefold() == MICROSOFT_COUNSELOR_BLURB_PROMPT.casefold():
                 continue
             student = session.query(Student).filter_by(student_id=student_id).one_or_none()
             if student is None and student_name:

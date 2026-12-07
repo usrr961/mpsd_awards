@@ -37,7 +37,9 @@ from config import (AWARD_MESSAGE_FILE, DASHBOARD_DEFAULT_HEIGHT, DASHBOARD_DEFA
                     SMTP_SERVER, SMTP_TIMEOUT, SMTP_USE_SSL, SMTP_USE_TLS, SENDER_EMAIL,
                     SMTP_USERNAME, WEB_RESOURCES_FILE, GOOGLE_SHEET_URL,
                     GOOGLE_STUDENT_HOURS_FORM_URL, GOOGLE_STUDENT_DATA_SHEET_URL,
-                    STUDENT_HOURS_FORM_URL, STUDENT_HOURS_WORKBOOK_URL)
+                    MICROSOFT_COUNSELOR_FORM_FILL_URL, MICROSOFT_COUNSELOR_FORM_PREFILL_URL,
+                    STUDENT_HOURS_FORM_URL,
+                    STUDENT_HOURS_WORKBOOK_URL)
 from database import (
     AwardOverride, PinHistory, SessionLocal, Student, Submission,
     export_database_backup, restore_database_backup,
@@ -47,11 +49,12 @@ from document_templates import (
     load_document_settings, save_document_settings,
 )
 from email_dispatcher import (build_counselor_google_form_url, generate_counselor_token,
-                              send_email, test_smtp_connection)
+                              build_counselor_microsoft_form_url, send_email,
+                              test_smtp_connection)
 from importer import (
     active_graduation_years, current_academic_year, import_counselor_form_responses, import_form_responses,
-    import_form_response_rows, import_student_award_history, import_student_directory,
-    is_student_award_history_file, rollover_students,
+    import_counselor_form_response_rows, import_form_response_rows, import_student_award_history,
+    import_student_directory, is_student_award_history_file, rollover_students,
 )
 from mailsend import (
     acquire_interactive_token, get_signed_in_email, plain_text_to_html, render_word_invitation,
@@ -381,6 +384,23 @@ class MSCloudSyncWorker(QThread):
             self.completed.emit(0, 0, str(error))
 
 
+class MSCounselorSyncWorker(QThread):
+    completed = pyqtSignal(int, int, str)
+
+    def __init__(self, workbook_url, parent=None):
+        super().__init__(parent)
+        self.workbook_url = workbook_url
+
+    def run(self):
+        try:
+            access_token = acquire_interactive_token(WORKBOOK_SCOPES)
+            rows = read_worksheet_rows(self.workbook_url, access_token, worksheet_name="Sheet1")
+            imported = import_counselor_form_response_rows(rows, require_token=True)
+            self.completed.emit(imported, len(rows), "")
+        except Exception as error:
+            self.completed.emit(0, 0, str(error))
+
+
 class GraphSendDialog(QDialog):
     def __init__(self, parent, rows, subject_template, invitation_label, template_path=None, body_template=""):
         super().__init__(parent)
@@ -599,6 +619,7 @@ class CSADashboard(QMainWindow):
     def _build_ui(self):
         self.setStyleSheet("""
             QMainWindow, QWidget { background: #eef2f5; color: #17202a; }
+            QLabel { background: #e7edf1; padding: 4px; margin: -4px; }
             QGroupBox { background: white; border: 1px solid #c8d3dc; border-radius: 4px; margin-top: 12px; padding: 12px; }
             QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; font-weight: bold; color: #183b56; }
             QPushButton { background: #2f6f9f; color: white; border: 0; padding: 6px 8px; min-height: 28px; font-size: 11px; border-radius: 3px; }
@@ -879,17 +900,26 @@ class CSADashboard(QMainWindow):
         if parsed_url.scheme().lower() != "https" or not parsed_url.host():
             QMessageBox.warning(self, "MS Cloud Sync", "Set a valid HTTPS workbook sharing URL in config.py.")
             return
-        worker = getattr(self, "ms_cloud_sync_worker", None)
-        if worker is not None and worker.isRunning():
+        workers = (
+            getattr(self, "ms_cloud_sync_worker", None),
+            getattr(self, "ms_counselor_sync_worker", None),
+        )
+        if any(worker is not None and worker.isRunning() for worker in workers):
             return
-        self.ms_sync_button.setEnabled(False)
+        self._set_ms_import_buttons_enabled(False)
         self.status.setText("MS Cloud Sync: signing in and reading Sheet2...")
         self.ms_cloud_sync_worker = MSCloudSyncWorker(workbook_url, self)
         self.ms_cloud_sync_worker.completed.connect(self._finish_ms_cloud_sync)
         self.ms_cloud_sync_worker.start()
 
+    def _set_ms_import_buttons_enabled(self, enabled):
+        for button_name in ("ms_sync_button", "ms_counselor_sync_button", "counselor_ms_sync_button"):
+            button = getattr(self, button_name, None)
+            if button is not None:
+                button.setEnabled(enabled)
+
     def _finish_ms_cloud_sync(self, imported, row_count, error):
-        self.ms_sync_button.setEnabled(True)
+        self._set_ms_import_buttons_enabled(True)
         if error:
             self.status.setText("MS Cloud Sync failed")
             QMessageBox.critical(self, "MS Cloud Sync failed", error)
@@ -898,6 +928,34 @@ class CSADashboard(QMainWindow):
         message = f"Imported {imported} new service submission(s) from {row_count} Sheet2 row(s)."
         self.status.setText(message)
         QMessageBox.information(self, "MS Cloud Sync complete", message)
+
+    def sync_ms_counselor_responses(self):
+        workers = (
+            getattr(self, "ms_cloud_sync_worker", None),
+            getattr(self, "ms_counselor_sync_worker", None),
+        )
+        if any(worker is not None and worker.isRunning() for worker in workers):
+            return
+        self._set_ms_import_buttons_enabled(False)
+        self.status.setText("Microsoft counselor sync: signing in and reading Sheet1...")
+        self.ms_counselor_sync_worker = MSCounselorSyncWorker(STUDENT_HOURS_WORKBOOK_URL, self)
+        self.ms_counselor_sync_worker.completed.connect(self._finish_ms_counselor_sync)
+        self.ms_counselor_sync_worker.finished.connect(self._release_ms_counselor_sync_worker)
+        self.ms_counselor_sync_worker.start()
+
+    def _finish_ms_counselor_sync(self, imported, row_count, error):
+        self._set_ms_import_buttons_enabled(True)
+        if error:
+            self.status.setText("Microsoft counselor sync failed")
+            QMessageBox.critical(self, "Microsoft counselor sync failed", error)
+            return
+        self.refresh_all()
+        message = f"Imported {imported} counselor response(s) from {row_count} Sheet1 row(s)."
+        self.status.setText(message)
+        QMessageBox.information(self, "Microsoft counselor sync complete", message)
+
+    def _release_ms_counselor_sync_worker(self):
+        self.ms_counselor_sync_worker = None
 
     def show_google_resources(self):
         dialog = QDialog(self)
@@ -927,7 +985,7 @@ class CSADashboard(QMainWindow):
         import_layout.addWidget(self._button("Service Hours / Pin History", self.import_hours), 0, 0)
         import_layout.addWidget(self._button("Student Roster", self.import_roster), 0, 1)
         import_layout.addWidget(self._button("Counselor Form Responses", self.import_counselor), 0, 2)
-        import_layout.addWidget(QLabel("Use CSV, XLSX, or XLSM. Roster needs Email; optional columns can be left out."), 1, 0, 1, 3)
+        import_layout.addWidget(QLabel("Use CSV, XLSX, or XLSM."), 1, 0, 1, 3)
         layout.addWidget(imports)
 
         rollover = QGroupBox("School-year rollover")
@@ -972,7 +1030,7 @@ class CSADashboard(QMainWindow):
         links_row.addWidget(self.ms_workbook_link, 1)
         resource_layout.addLayout(links_row)
 
-        self.ms_sync_button = self._button("Import from Excel", self.sync_ms_workbook)
+        self.ms_sync_button = self._button("Import Hours from Excel", self.sync_ms_workbook)
         self.ms_sync_button.setToolTip(
             "Imports Sheet2 columns Student Name, Student id, Hours Submitted, and File upload URL. "
             "Sign in with a Microsoft work or school account that can access the workbook."
@@ -980,6 +1038,13 @@ class CSADashboard(QMainWindow):
         sync_row = QHBoxLayout()
         sync_row.addWidget(self.ms_sync_button)
         sync_row.addWidget(self._button("Google Forms & Sheet", self.show_google_resources))
+        self.ms_counselor_sync_button = self._button(
+            "Import Counselor Responses from Excel", self.sync_ms_counselor_responses
+        )
+        self.ms_counselor_sync_button.setToolTip(
+            "Imports Sheet1 columns Student ID, Student Name, Owl Pin Blurb, JWT (DO NOT EDIT), and Confirm."
+        )
+        sync_row.addWidget(self.ms_counselor_sync_button)
         sync_row.addStretch()
         resource_layout.addLayout(sync_row)
         layout.addWidget(resource_group)
@@ -989,8 +1054,10 @@ class CSADashboard(QMainWindow):
             "Roster: Email required. Optional: Student ID, Full Name, Grade Level, Parent Email, Counselor Email, Graduation Year, Owl Rubric Score.\n"
             "Hours: Email, Student ID, or Student Name plus Hours Submitted; File Upload URL optional; School Year is ignored.\n"
             "Pin history: Student ID, Class Of, and Grade 09-12 Pin columns.\n"
-            "Counselor form: Student ID, Owl Pin Blurb, Confirm (must include Nominate); JWT is optional."
+            "Counselor forms: Student ID, Owl Pin Blurb, Confirm (must include Nominate). "
+            "Microsoft Sheet1 imports require a valid JWT; legacy Google imports allow it to be blank."
         )
+        expected_text.setStyleSheet("font-size: 10px; background:none;")
         expected_text.setWordWrap(True)
         expected_layout = QVBoxLayout(expected)
         expected_layout.addWidget(expected_text)
@@ -1078,15 +1145,50 @@ class CSADashboard(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         top = QGridLayout()
-        top.addWidget(QLabel("Generate counselor requests or send them directly with the Email Center composer."), 0, 0, 1, 3)
+        top.addWidget(QLabel("Generate counselor requests, send them with Microsoft Graph, or import form responses."), 0, 0, 1, 3)
         top.addWidget(self._button("Export Counselor Autocrat CSV", self.export_counselor), 1, 0)
-        top.addWidget(self._button("Send Counselor Emails", self.compose_counselor), 1, 1)
+        top.addWidget(self._button("Send Counselor Emails SMTP", self.compose_counselor), 1, 1)
         top.addWidget(self._button("Import Google Form CSV", self.import_counselor), 1, 2)
+        self.counselor_ms_sync_button = self._button(
+            "Import Microsoft Form Responses (Sheet1)", self.sync_ms_counselor_responses
+        )
+        self.counselor_ms_sync_button.setToolTip(
+            "Imports counselor responses from Sheet1. Responses must include a valid student JWT."
+        )
+        top.addWidget(self.counselor_ms_sync_button, 2, 0)
+        self.counselor_graph_send_button = self._button(
+            "Send Counselor Owl Requests", self.send_graph_counselor_requests
+        )
+        self.counselor_graph_send_button.setToolTip(
+            "Preview the Microsoft Form request, send a test, or send to all eligible counselors."
+        )
+        top.addWidget(self.counselor_graph_send_button, 2, 1)
+        top.addWidget(self._button("Microsoft Form Links", self.show_counselor_form_links), 2, 2)
         layout.addLayout(top)
         self.counselor_table = self._table(["Student", "Student ID", "Grade", "Counselor Email", "Write-up Status"])
         self.counselor_table.cellDoubleClicked.connect(self.show_student_detail)
         layout.addWidget(self.counselor_table)
         return tab
+
+    def show_counselor_form_links(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Microsoft Counselor Forms")
+        dialog.setMinimumWidth(420)
+        layout = QVBoxLayout(dialog)
+        links = (
+            ("Open blank counselor form", MICROSOFT_COUNSELOR_FORM_FILL_URL),
+            ("Open prefilled form template", MICROSOFT_COUNSELOR_FORM_PREFILL_URL),
+        )
+        for label, url in links:
+            button = QPushButton(label)
+            button.clicked.connect(
+                lambda _checked=False, target=url: QDesktopServices.openUrl(QUrl(target))
+            )
+            layout.addWidget(button)
+        close_button = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close_button.rejected.connect(dialog.reject)
+        layout.addWidget(close_button)
+        dialog.exec()
 
     def _stats_tab(self):
         tab = QWidget()
@@ -1172,7 +1274,7 @@ class CSADashboard(QMainWindow):
         actions = QGridLayout()
         send_group = QGroupBox("Send award invitations")
         send_layout = QGridLayout(send_group)
-        send_layout.addWidget(self._button("Counselor Owl Requests", self.compose_counselor), 0, 0)
+        send_layout.addWidget(self._button("Send Counselor Owl Requests", self.compose_counselor), 0, 0)
         send_layout.addWidget(self._button("Grades 9-11 Awards", self.compose_student_awards), 0, 1)
         send_layout.addWidget(self._button("Senior Service Pins", self.compose_senior_awards), 1, 0)
         send_layout.addWidget(self._button("Senior MHS Awards Night", self.compose_senior_mhs_awards), 1, 1)
@@ -1200,7 +1302,7 @@ class CSADashboard(QMainWindow):
         self.graph_grade_button = self._button("Grades 9-11 Word Letters", self.send_graph_grade_awards)
         self.graph_senior_button = self._button("Senior Service Pin Word Letters", self.send_graph_senior_awards)
         self.graph_mhs_button = self._button("Senior MHS Awards Word Letters", self.send_graph_mhs_awards)
-        self.graph_counselor_button = self._button("Counselor Owl Requests", self.send_graph_counselor_requests)
+        self.graph_counselor_button = self._button("Send Counselor Owl Requests", self.send_graph_counselor_requests)
         self.graph_send_buttons = [
             self.graph_grade_button, self.graph_senior_button, self.graph_mhs_button, self.graph_counselor_button,
         ]
@@ -2034,7 +2136,7 @@ class CSADashboard(QMainWindow):
             "Counselor Owl Requests",
             body_template=(
                 "Dear Counselor,\n\n{student_name} has earned an Owl Pin. Please submit a one-paragraph "
-                "write-up here:\n{google_form_url}\n\nThank you,\nCSA Team"
+                "write-up here:\n{microsoft_form_url}\n\nThank you,\nCSA Team"
             ),
         )
 
@@ -2101,7 +2203,10 @@ class CSADashboard(QMainWindow):
 
     def _set_graph_send_running(self, running):
         self.graph_send_running = running
-        for button in self.graph_send_buttons:
+        buttons = self.graph_send_buttons + [getattr(self, "counselor_graph_send_button", None)]
+        for button in buttons:
+            if button is None:
+                continue
             button.setEnabled(not running)
         self.graph_sign_out_button.setEnabled(not running)
 
@@ -2457,6 +2562,7 @@ class CSADashboard(QMainWindow):
                 "grade": student.grade_level or "",
                 "service_pin": "Owl",
                 "google_form_url": build_counselor_google_form_url(student, token),
+                "microsoft_form_url": build_counselor_microsoft_form_url(student, token),
                 "jwt": token,
                 "request_status": "Received" if self._writeup(student) else "Pending",
                 "email_subject": f"CSA Owl Pin write-up for {student.full_name}",
@@ -2637,12 +2743,15 @@ class CSADashboard(QMainWindow):
         self.status.setText(f"Exported pin history CSV: {path}")
 
     def closeEvent(self, event):
-        sync_worker = getattr(self, "ms_cloud_sync_worker", None)
-        if sync_worker is not None and sync_worker.isRunning():
+        sync_workers = (
+            getattr(self, "ms_cloud_sync_worker", None),
+            getattr(self, "ms_counselor_sync_worker", None),
+        )
+        if any(worker is not None and worker.isRunning() for worker in sync_workers):
             QMessageBox.warning(
                 self,
-                "MS Cloud Sync in progress",
-                "Wait for the current import to finish before closing the app.",
+                "Microsoft import in progress",
+                "Wait for the current Microsoft import to finish before closing the app.",
             )
             event.ignore()
             return
