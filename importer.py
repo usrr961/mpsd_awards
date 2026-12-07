@@ -68,8 +68,8 @@ def is_student_award_history_file(path: Any) -> bool:
     return required.issubset(headers)
 
 
-def import_student_directory(path: Any, session=None) -> int:
-    """Upsert roster records and graduate active students missing from the roster."""
+def import_student_directory(path: Any, session=None, *, graduate_missing=False) -> int:
+    """Upsert roster records and optionally graduate active students missing from the roster."""
     owns_session = session is None
     session = session or SessionLocal()
     seen_emails: set[str] = set()
@@ -102,9 +102,10 @@ def import_student_directory(path: Any, session=None) -> int:
                 except ValueError:
                     pass
             student.status = "ACTIVE" if is_active else "GRADUATED"
-        for student in session.query(Student).filter_by(status="ACTIVE"):
-            if student.email not in seen_emails:
-                student.status = "GRADUATED"
+        if graduate_missing:
+            for student in session.query(Student).filter_by(status="ACTIVE"):
+                if student.email not in seen_emails:
+                    student.status = "GRADUATED"
         if owns_session:
             session.commit()
         return len(seen_emails)

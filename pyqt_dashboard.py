@@ -20,7 +20,7 @@ from openpyxl import Workbook
 from PyQt6.QtCore import QItemSelectionModel, QThread, QTimer, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QIcon
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QInputDialog,
     QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QProgressBar, QPushButton, QPlainTextEdit, QSpinBox, QSplitter, QTabWidget,
     QSystemTrayIcon, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout,
@@ -2020,8 +2020,33 @@ class CSADashboard(QMainWindow):
 
     def import_roster(self):
         path = self._choose_file("Import student roster", "CSV/XLSX (*.csv *.xlsx *.xlsm)")
-        if path:
-            self._run_import(import_student_directory, path, "roster records")
+        if not path:
+            return
+        confirmation = QMessageBox(self)
+        confirmation.setWindowTitle("Import student roster")
+        confirmation.setIcon(QMessageBox.Icon.Question)
+        confirmation.setText("Choose whether to graduate active students missing from this file.")
+        confirmation.setInformativeText(
+            "Don't Graduate Missing keeps omitted students unchanged., merging data. "
+            "Graduate Missing treats this file as the complete roster, overwriting data."
+        )
+        keep_missing_button = confirmation.addButton(
+            "Don't Graduate Missing (MERGE)", QMessageBox.ButtonRole.NoRole
+        )
+        graduate_missing_button = confirmation.addButton(
+            "Graduate Missing (OVERWRITE)", QMessageBox.ButtonRole.YesRole
+        )
+        confirmation.setDefaultButton(keep_missing_button)
+        confirmation.exec()
+        clicked_button = confirmation.clickedButton()
+        if clicked_button not in {keep_missing_button, graduate_missing_button}:
+            return
+        self._run_import(
+            import_student_directory,
+            path,
+            "roster records",
+            graduate_missing=clicked_button is graduate_missing_button,
+        )
 
     def export_full_backup(self):
         default_path = Path.home() / "Documents" / f"CSA_backup_{datetime.now():%Y%m%d_%H%M%S}.sqlite3"
@@ -2070,9 +2095,9 @@ class CSADashboard(QMainWindow):
         if path:
             self._run_import(import_counselor_form_responses, path, "counselor responses")
 
-    def _run_import(self, function, path, label):
+    def _run_import(self, function, path, label, **options):
         try:
-            count = function(path)
+            count = function(path, **options)
             QMessageBox.information(self, "Import Complete", f"Imported {count} {label}.")
             self.refresh_all()
         except Exception as error:
@@ -2497,6 +2522,21 @@ class CSADashboard(QMainWindow):
         if not grades:
             return
         grades = sorted(grades)
+        output_mode, accepted = QInputDialog.getItem(
+            self,
+            "Awards names document format",
+            "Choose how to organize the selected grades:",
+            ["Separate document per grade", "One document for all selected grades"],
+            0,
+            False,
+        )
+        if not accepted:
+            return
+        grade_groups = (
+            [(grade, [grade]) for grade in grades]
+            if output_mode == "Separate document per grade"
+            else [(", ".join(grades), grades)]
+        )
         settings = self._current_document_settings()
         template_path = Path(settings["templates"]["names"]).expanduser()
         if not template_path.is_file():
@@ -2509,11 +2549,12 @@ class CSADashboard(QMainWindow):
             return
         try:
             base_path = Path(output_path)
-            for grade in grades:
+            destinations = []
+            for grade_label, grade_group in grade_groups:
                 award_names = {award: [] for award in (*AWARD_ORDER, "Owl")}
                 for summary in self.summaries:
                     student = summary["student"]
-                    if str(student.grade_level) != grade or student.status != "ACTIVE":
+                    if str(student.grade_level) not in grade_group or student.status != "ACTIVE":
                         continue
                     service_award = summary.get("hour_pin") or ""
                     award_label = summary.get("award_label") or summary["current_pin"] or ""
@@ -2529,25 +2570,28 @@ class CSADashboard(QMainWindow):
                     replacement = re.sub(
                         r"<<([^<>]+)>>",
                         lambda match: (
-                            f"Grade {grade}" if match.group(1).strip().upper() == "GRADE"
+                            grade_label if match.group(1).strip().upper() == "GRADE"
                             else ", ".join(award_names.get(match.group(1).strip(), []))
                         ),
                         paragraph.text,
                     )
                     self._replace_doc_paragraph(paragraph, replacement)
-                destination = base_path if len(grades) == 1 else base_path.with_name(
-                    f"{base_path.stem}_grade_{grade}{base_path.suffix}"
+                destination = (
+                    base_path if len(grade_groups) == 1
+                    else base_path.with_name(
+                        f"{base_path.stem}_grade_{grade_label}{base_path.suffix}"
+                    )
                 )
                 document.save(destination)
+                destinations.append(destination)
         except OSError as error:
             QMessageBox.critical(self, "Document export failed", str(error))
             return
-        for grade in grades:
-            destination = base_path if len(grades) == 1 else base_path.with_name(
-                f"{base_path.stem}_grade_{grade}{base_path.suffix}"
-            )
+        for destination in destinations:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(destination.resolve())))
-        self.status.setText(f"Created awards program names document(s) for grades {', '.join(grades)}")
+        self.status.setText(
+            f"Created awards program names document(s) for grades {', '.join(grades)}"
+        )
 
     def _mail_merge_counselor_rows(self):
         rows = []
