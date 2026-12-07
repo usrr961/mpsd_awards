@@ -369,8 +369,8 @@ def import_counselor_form_response_rows(rows: Iterable[dict[str, Any]], session=
             student_name = _value(row, "student name")
             writeup = _value(row, "owl pin blurb")
             token = _value(row, "jwt (do not edit)", "jwt")
-            confirmation = _value(row, "confirm").lower()
-            if not student_id or not writeup or "nominate" not in confirmation:
+            confirmation = _value(row, "confirm").strip().casefold()
+            if not student_id or not writeup or not confirmation.startswith("yes") or "nominate" not in confirmation:
                 continue
             if require_token and not token:
                 continue
