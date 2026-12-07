@@ -752,7 +752,9 @@ class CSADashboard(QMainWindow):
             roster_count = import_student_directory(roster_path, session=session)
             session.flush()
             hours_count = import_form_responses(hours_path, session=session)
-            counselor_count = import_counselor_form_responses(counselor_path, session=session)
+            counselor_count = import_counselor_form_responses(
+                counselor_path, session=session, require_token=False
+            )
             session.commit()
         except Exception as error:
             session.rollback()
@@ -1054,8 +1056,8 @@ class CSADashboard(QMainWindow):
             "Roster: Email required. Optional: Student ID, Full Name, Grade Level, Parent Email, Counselor Email, Graduation Year, Owl Rubric Score.\n"
             "Hours: Email, Student ID, or Student Name plus Hours Submitted; File Upload URL optional; School Year is ignored.\n"
             "Pin history: Student ID, Class Of, and Grade 09-12 Pin columns.\n"
-            "Counselor forms: Student ID, Owl Pin Blurb, Confirm (must include Nominate). "
-            "Microsoft Sheet1 imports require a valid JWT; legacy Google imports allow it to be blank."
+            "Counselor forms: Student ID, Owl Pin Blurb, JWT (DO NOT EDIT), and Confirm (must include Nominate). "
+            "Google CSV and Microsoft Sheet1 imports require a valid JWT."
         )
         expected_text.setStyleSheet("font-size: 10px; background:none;")
         expected_text.setWordWrap(True)

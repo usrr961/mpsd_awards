@@ -18,7 +18,7 @@ MICROSOFT_COUNSELOR_BLURB_FIELD = "rab74af8846704f6fb413412abfcaca9f"
 MICROSOFT_COUNSELOR_JWT_FIELD = "r94e6c201123e436e933de7c09f5335ec"
 MICROSOFT_COUNSELOR_CONFIRM_FIELD = "r32dca5ab6baa4585b08174d5566e0094"
 MICROSOFT_COUNSELOR_CONFIRMATION = '"Yes, I nominate this student for a Community Service Awards Owl pin."'
-MICROSOFT_COUNSELOR_BLURB_PROMPT = "BLURB HERE for them to reply with"
+MICROSOFT_COUNSELOR_BLURB_PROMPT = "BLURB HERE"
 STUDENT_HOURS_FORM_URL = "https://forms.cloud.microsoft/r/js7z00iabg"
 STUDENT_HOURS_WORKBOOK_URL = "https://montclairk12njus-my.sharepoint.com/:x:/r/personal/rnasir27_montclairps_org/Documents/Community%20Service%20Hours%20Responses.xlsx?d=w5bb5cfbd752648de98f16b9bbc07dcca&csf=1&web=1&e=wABV4G"
 COUNSELOR_FORM_STUDENT_ID_ENTRY = "2053230864"

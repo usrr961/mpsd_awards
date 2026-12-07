@@ -351,12 +351,14 @@ def import_student_award_history(path: Any, session=None) -> int:
             session.close()
 
 
-def import_counselor_form_responses(path: Any, session=None) -> int:
-    """Import Google Form counselor responses using the exported column names."""
-    return import_counselor_form_response_rows(_rows_from_file(path), session=session)
+def import_counselor_form_responses(path: Any, session=None, *, require_token=True) -> int:
+    """Import Google Form counselor responses with a valid student JWT."""
+    return import_counselor_form_response_rows(
+        _rows_from_file(path), session=session, require_token=require_token
+    )
 
 
-def import_counselor_form_response_rows(rows: Iterable[dict[str, Any]], session=None, *, require_token=False) -> int:
+def import_counselor_form_response_rows(rows: Iterable[dict[str, Any]], session=None, *, require_token=True) -> int:
     """Import counselor response rows from a Google or Microsoft Forms export."""
     owns_session = session is None
     session = session or SessionLocal()
