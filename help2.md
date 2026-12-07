@@ -8,10 +8,12 @@ On Mac, open `run/Launch CSA.command`. On Windows, open `run/Launch CSA.bat`. Fi
 
 ## 1. Import Data
 
-Open **Data Imports**. Files can be CSV, XLSX, or XLSM. Import the roster before hours so each submission can be matched to a student.
+Open **Data Imports**. Files can be CSV, XLSX, or XLSM. Import the roster before hours so each submission can be matched to a student. The first page also links to the Community Service Hours Submission form and supports **MS Cloud Sync** from Sheet2 of a configured Microsoft Excel workbook.
+
+Save the workbook sharing URL and choose **MS Cloud Sync: Import Sheet2** to import `Student Name`, `Student id`, `Hours Submitted`, and `File upload URL`. Existing upload URLs are skipped on subsequent syncs. Sign in with a Microsoft work or school account that has access to the workbook.
 
 - **Roster:** `Email` is required. Optional columns: `Student ID`, `Full Name`, `Grade Level`, `Parent Email`, `Counselor Email`, `Graduation Year`, and `Owl Rubric Score`. Blank or omitted parent/counselor addresses leave saved addresses unchanged. Import the complete active roster; active students missing from it are marked graduated.
-- **Service hours:** `Email` and `Hours Submitted` are required. `File Upload URL` is optional. `Timestamp` and `School Year` are ignored; hours are recorded in the current academic year.
+- **Service hours:** `Hours Submitted` and at least one of `Email`, `Student ID`, or `Student Name` are required. Names must uniquely match a student in the roster. `File Upload URL` is optional. `Timestamp` and `School Year` are ignored; hours are recorded in the current academic year.
 - **Pin history:** Include `Student ID`, `Class Of`, and `Grade 09 Pin` through `Grade 12 Pin`. Blank and `Hour<Req` cells are skipped.
 - **Counselor responses:** Include `Student ID`, `Owl Pin Blurb`, and `Confirm` with a value containing `Nominate`. `JWT (DO NOT EDIT)` is optional; if included, leave it unchanged.
 

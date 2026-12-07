@@ -185,29 +185,95 @@ def rollover_students(path: Any, session=None) -> dict[str, int]:
             session.close()
 
 
-def import_form_responses(path: Any, session=None) -> int:
-    """Import one submission per response row from a CSV/XLSX export."""
+def import_form_responses(path: Any, session=None, *, skip_existing_upload_urls=False) -> int:
+    """Import service-hour rows from a local CSV or Excel file."""
+    return import_form_response_rows(
+        _rows_from_file(path),
+        session=session,
+        skip_existing_upload_urls=skip_existing_upload_urls,
+    )
+
+
+def import_form_response_rows(rows: Iterable[dict[str, Any]], session=None, *, skip_existing_upload_urls=False) -> int:
+    """Import hours matched by email, student ID, or an unambiguous student name."""
     owns_session = session is None
     session = session or SessionLocal()
     imported = 0
     school_year = current_academic_year()
     try:
-        for row in _rows_from_file(path):
+        students = session.query(Student).all()
+        by_email = {}
+        by_student_id = {}
+        by_name = {}
+        for student in students:
+            by_email.setdefault(student.email.strip().casefold(), []).append(student)
+            if student.student_id:
+                by_student_id.setdefault(student.student_id.strip().casefold(), []).append(student)
+            normalized_name = " ".join((student.full_name or "").split()).casefold()
+            if normalized_name:
+                by_name.setdefault(normalized_name, []).append(student)
+
+        existing_upload_urls = set()
+        if skip_existing_upload_urls:
+            existing_upload_urls = {
+                url for (url,) in session.query(Submission.file_upload_url).filter(
+                    Submission.file_upload_url.isnot(None),
+                    Submission.file_upload_url != "",
+                )
+            }
+
+        for row in rows:
             email = _value(row, "email", "email address").lower()
+            student_id = _value(row, "student id", "student number")
+            student_name = " ".join(_value(row, "student name", "full name", "name").split())
             hours_text = _value(row, "hours", "hours submitted", "service hours")
-            if not email or not hours_text:
+            file_upload_url = _value(row, "file upload url", "file upload")
+            if not (email or student_id or student_name) or not hours_text:
+                continue
+            if skip_existing_upload_urls and file_upload_url and file_upload_url in existing_upload_urls:
                 continue
             try:
                 hours = float(hours_text)
             except ValueError:
                 continue
-            student = session.query(Student).filter_by(email=email).one_or_none()
+
+            identifier_matches = []
+            if email:
+                matches = by_email.get(email.casefold(), [])
+                if matches:
+                    identifier_matches.append({student.id: student for student in matches})
+            if student_id:
+                matches = by_student_id.get(student_id.casefold(), [])
+                if matches:
+                    identifier_matches.append({student.id: student for student in matches})
+            if student_name:
+                matches = by_name.get(student_name.casefold(), [])
+                if matches:
+                    identifier_matches.append({student.id: student for student in matches})
+
+            if identifier_matches:
+                matching_ids = set.intersection(*(set(matches) for matches in identifier_matches))
+                student = identifier_matches[0][next(iter(matching_ids))] if len(matching_ids) == 1 else None
+                has_conflicting_matches = not matching_ids
+            else:
+                student = None
+                has_conflicting_matches = False
+
+            if has_conflicting_matches:
+                continue
+            if identifier_matches and student is None:
+                continue
             if student is None:
+                if not email:
+                    continue
                 student = Student(email=email, status="ACTIVE")
                 session.add(student)
                 session.flush()
+                by_email.setdefault(email.casefold(), []).append(student)
             session.add(Submission(student_id=student.id, school_year=school_year, hours_submitted=hours,
-                                   file_upload_url=_value(row, "file upload url", "file upload")))
+                                   file_upload_url=file_upload_url))
+            if file_upload_url:
+                existing_upload_urls.add(file_upload_url)
             imported += 1
         if owns_session:
             session.commit()

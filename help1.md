@@ -125,7 +125,7 @@ Hours Submitted
 File Upload URL
 ```
 
-`Email` and `Hours Submitted` are required. `File Upload URL` is optional. `Timestamp` and `School Year` are ignored; imported hours are recorded in the current academic year.
+`Hours Submitted` and at least one of `Email`, `Student ID`, or `Student Name` are required. A name must uniquely match a student in the roster. `File Upload URL` is optional. `Timestamp` and `School Year` are ignored; imported hours are recorded in the current academic year.
 
 ### Pin History
 

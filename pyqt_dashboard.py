@@ -1,6 +1,7 @@
 """PyQt6 desktop dashboard for the Community Service Awards system."""
 
 import csv
+import html
 import json
 import math
 import re
@@ -34,7 +35,9 @@ from config import (AWARD_MESSAGE_FILE, DASHBOARD_DEFAULT_HEIGHT, DASHBOARD_DEFA
                     EXPORT_DIRECTORY, FILE_PRODUCER, FILE_PUBLISHER, OWL_TOP_PERCENTAGE,
                     SMTP_PASSWORD, SMTP_PORT,
                     SMTP_SERVER, SMTP_TIMEOUT, SMTP_USE_SSL, SMTP_USE_TLS, SENDER_EMAIL,
-                    SMTP_USERNAME, WEB_RESOURCES_FILE)
+                    SMTP_USERNAME, WEB_RESOURCES_FILE, GOOGLE_SHEET_URL,
+                    GOOGLE_STUDENT_HOURS_FORM_URL, GOOGLE_STUDENT_DATA_SHEET_URL,
+                    STUDENT_HOURS_FORM_URL, STUDENT_HOURS_WORKBOOK_URL)
 from database import (
     AwardOverride, PinHistory, SessionLocal, Student, Submission,
     export_database_backup, restore_database_backup,
@@ -47,13 +50,14 @@ from email_dispatcher import (build_counselor_google_form_url, generate_counselo
                               send_email, test_smtp_connection)
 from importer import (
     active_graduation_years, current_academic_year, import_counselor_form_responses, import_form_responses,
-    import_student_award_history, import_student_directory, is_student_award_history_file,
-    rollover_students,
+    import_form_response_rows, import_student_award_history, import_student_directory,
+    is_student_award_history_file, rollover_students,
 )
 from mailsend import (
     acquire_interactive_token, get_signed_in_email, plain_text_to_html, render_word_invitation,
     send_graph_email, sign_out_account, send_word_invitation, word_attachment_name,
 )
+from ms_cloud_sync import WORKBOOK_SCOPES, read_worksheet_rows
 from web_server import LANPortal, local_ip_addresses
 
 
@@ -360,6 +364,23 @@ class GraphMailSendWorker(QThread):
         self.completed.emit(sent, len(self.rows), summary)
 
 
+class MSCloudSyncWorker(QThread):
+    completed = pyqtSignal(int, int, str)
+
+    def __init__(self, workbook_url, parent=None):
+        super().__init__(parent)
+        self.workbook_url = workbook_url
+
+    def run(self):
+        try:
+            access_token = acquire_interactive_token(WORKBOOK_SCOPES)
+            rows = read_worksheet_rows(self.workbook_url, access_token, worksheet_name="Sheet2")
+            imported = import_form_response_rows(rows, skip_existing_upload_urls=True)
+            self.completed.emit(imported, len(rows), "")
+        except Exception as error:
+            self.completed.emit(0, 0, str(error))
+
+
 class GraphSendDialog(QDialog):
     def __init__(self, parent, rows, subject_template, invitation_label, template_path=None, body_template=""):
         super().__init__(parent)
@@ -640,7 +661,7 @@ class CSADashboard(QMainWindow):
             "school student directories and manages custom communications.</p>"
             "<hr>"
             "<p><b>CSA Google Sheet:</b><br>"
-            "<a href='https://docs.google.com/spreadsheets/d/1QqvtbFZAvZf2HWrLOggJQt6xNI_hBJuO5mM6B8dEukQ/edit'>"
+            f"<a href='{html.escape(GOOGLE_SHEET_URL, quote=True)}'>"
             "Open the Community Service Awards Google Sheet</a></p>"
         )
         about.setOpenExternalLinks(False)
@@ -844,6 +865,60 @@ class CSADashboard(QMainWindow):
         button.clicked.connect(slot)
         return button
 
+    @staticmethod
+    def _web_resources():
+        try:
+            resources = json.loads(Path(WEB_RESOURCES_FILE).read_text(encoding="utf-8"))
+            return resources if isinstance(resources, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def sync_ms_workbook(self):
+        workbook_url = STUDENT_HOURS_WORKBOOK_URL.strip()
+        parsed_url = QUrl(workbook_url)
+        if parsed_url.scheme().lower() != "https" or not parsed_url.host():
+            QMessageBox.warning(self, "MS Cloud Sync", "Set a valid HTTPS workbook sharing URL in config.py.")
+            return
+        worker = getattr(self, "ms_cloud_sync_worker", None)
+        if worker is not None and worker.isRunning():
+            return
+        self.ms_sync_button.setEnabled(False)
+        self.status.setText("MS Cloud Sync: signing in and reading Sheet2...")
+        self.ms_cloud_sync_worker = MSCloudSyncWorker(workbook_url, self)
+        self.ms_cloud_sync_worker.completed.connect(self._finish_ms_cloud_sync)
+        self.ms_cloud_sync_worker.start()
+
+    def _finish_ms_cloud_sync(self, imported, row_count, error):
+        self.ms_sync_button.setEnabled(True)
+        if error:
+            self.status.setText("MS Cloud Sync failed")
+            QMessageBox.critical(self, "MS Cloud Sync failed", error)
+            return
+        self.refresh_all()
+        message = f"Imported {imported} new service submission(s) from {row_count} Sheet2 row(s)."
+        self.status.setText(message)
+        QMessageBox.information(self, "MS Cloud Sync complete", message)
+
+    def show_google_resources(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Google Forms and Sheets")
+        dialog.setMinimumWidth(420)
+        layout = QVBoxLayout(dialog)
+        resources = (
+            ("Open Student Hours Form", GOOGLE_STUDENT_HOURS_FORM_URL),
+            ("Open Student Data Google Sheet", GOOGLE_STUDENT_DATA_SHEET_URL),
+        )
+        for label, url in resources:
+            button = QPushButton(label)
+            button.clicked.connect(
+                lambda _checked=False, target=url: QDesktopServices.openUrl(QUrl(target))
+            )
+            layout.addWidget(button)
+        close_button = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close_button.rejected.connect(dialog.reject)
+        layout.addWidget(close_button)
+        dialog.exec()
+
     def _imports_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -875,29 +950,44 @@ class CSADashboard(QMainWindow):
         backup_layout.addLayout(backup_buttons)
         layout.addWidget(backup_group)
 
-        resource_group = QGroupBox("Student data sources")
-        resource_layout = QHBoxLayout(resource_group)
-        resources = {}
-        try:
-            resources = json.loads(Path(WEB_RESOURCES_FILE).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pass
-        source_links = (
-            ("Open Student Hours Form", resources.get("Student Hours Form", "https://docs.google.com/forms/d/e/1FAIpQLSf-JrcwMXfD18MzPoMpum1yuOflc2dr4Kt30f7zj-_7fXHCpw/viewform?usp=dialog")),
-            ("Open Student Data Google Sheet", resources.get("Google Sheet", "https://docs.google.com/spreadsheets/d/1QqvtbFZAvZf2HWrLOggJQt6xNI_hBJuO5mM6B8dEukQ/edit?gid=171911340#gid=171911340")),
+        resource_group = QGroupBox("Microsoft Forms and Excel")
+        resource_layout = QVBoxLayout(resource_group)
+        form_link = QLabel(
+            f'<a href="{html.escape(STUDENT_HOURS_FORM_URL, quote=True)}">'
+            "Community Service Hours Submission Form - Fill out form</a>"
         )
-        for label, url in source_links:
-            link = QLabel(f"<a href='{url}'>{label}</a>")
-            link.setOpenExternalLinks(False)
-            link.linkActivated.connect(lambda clicked_url: QDesktopServices.openUrl(QUrl(clicked_url)))
-            resource_layout.addWidget(link)
-        resource_layout.addStretch()
+        form_link.setOpenExternalLinks(True)
+        form_link.setWordWrap(True)
+
+        workbook_url = STUDENT_HOURS_WORKBOOK_URL
+        self.ms_workbook_link = QLabel()
+        self.ms_workbook_link.setOpenExternalLinks(True)
+        self.ms_workbook_link.setWordWrap(True)
+        self.ms_workbook_link.setText(
+            f'<a href="{html.escape(workbook_url, quote=True)}">Open Microsoft Excel workbook</a>'
+        )
+
+        links_row = QHBoxLayout()
+        links_row.addWidget(form_link, 1)
+        links_row.addWidget(self.ms_workbook_link, 1)
+        resource_layout.addLayout(links_row)
+
+        self.ms_sync_button = self._button("Import from Excel", self.sync_ms_workbook)
+        self.ms_sync_button.setToolTip(
+            "Imports Sheet2 columns Student Name, Student id, Hours Submitted, and File upload URL. "
+            "Sign in with a Microsoft work or school account that can access the workbook."
+        )
+        sync_row = QHBoxLayout()
+        sync_row.addWidget(self.ms_sync_button)
+        sync_row.addWidget(self._button("Google Forms & Sheet", self.show_google_resources))
+        sync_row.addStretch()
+        resource_layout.addLayout(sync_row)
         layout.addWidget(resource_group)
 
         expected = QGroupBox("Accepted columns")
         expected_text = QLabel(
             "Roster: Email required. Optional: Student ID, Full Name, Grade Level, Parent Email, Counselor Email, Graduation Year, Owl Rubric Score.\n"
-            "Hours: Email and Hours Submitted required; File Upload URL optional; School Year is ignored.\n"
+            "Hours: Email, Student ID, or Student Name plus Hours Submitted; File Upload URL optional; School Year is ignored.\n"
             "Pin history: Student ID, Class Of, and Grade 09-12 Pin columns.\n"
             "Counselor form: Student ID, Owl Pin Blurb, Confirm (must include Nominate); JWT is optional."
         )
@@ -980,6 +1070,7 @@ class CSADashboard(QMainWindow):
         top.addWidget(self._button("Export Pin History CSV", self.export_history))
         layout.addLayout(top)
         self.history_table = self._table(["Email", "Student ID", "Full Name", "Grade"])
+        self.history_table.cellDoubleClicked.connect(self.show_student_detail)
         layout.addWidget(self.history_table)
         return tab
 
@@ -1377,7 +1468,9 @@ class CSADashboard(QMainWindow):
                 continue
             if status_filter == "Graduated Only" and student.status != "GRADUATED":
                 continue
+            row = self.history_table.rowCount()
             self._add_row(self.history_table, values)
+            self.history_table.item(row, 0).setData(Qt.ItemDataRole.UserRole, student.id)
 
     def refresh_counselors(self):
         if not hasattr(self, "counselor_table"):
@@ -1410,7 +1503,9 @@ class CSADashboard(QMainWindow):
 
     def show_student_detail(self, row, _column):
         table = self.sender()
-        if table is self.rubric_table or table is self.counselor_table:
+        if table is self.history_table:
+            identity_item = table.item(row, 0)
+        elif table is self.rubric_table or table is self.counselor_table:
             identity_item = table.item(row, 1)
         else:
             identity_item = self.student_table.item(row, 1)
@@ -1420,7 +1515,15 @@ class CSADashboard(QMainWindow):
         summary = next((item for item in self.summaries if item["student"].id == student_id), None)
         if summary is None:
             return
-        student = summary["student"]
+        session = SessionLocal()
+        try:
+            student = (session.query(Student)
+                       .options(selectinload(Student.submissions), selectinload(Student.pin_history))
+                       .filter_by(id=student_id).one_or_none())
+        finally:
+            session.close()
+        if student is None:
+            return
         dialog = QDialog(self)
         dialog.setWindowTitle("Edit Student")
         dialog.setMinimumWidth(560)
@@ -1455,6 +1558,35 @@ class CSADashboard(QMainWindow):
         owl.setChecked(bool(summary.get("admin_owl_override")))
         layout.addWidget(standard)
         layout.addWidget(owl)
+
+        submissions_group = QGroupBox("Service submissions and uploaded files")
+        submissions_layout = QVBoxLayout(submissions_group)
+        submissions = sorted(
+            student.submissions,
+            key=lambda submission: (submission.school_year, submission.id),
+            reverse=True,
+        )
+        if not submissions:
+            submissions_layout.addWidget(QLabel("No service-hour submissions recorded."))
+        for submission in submissions:
+            submissions_layout.addWidget(QLabel(
+                f"{html.escape(submission.school_year)} | {submission.hours_submitted:g} hours"
+            ))
+            urls = re.findall(r"https?://[^\s<>\"']+", submission.file_upload_url or "")
+            urls = list(dict.fromkeys(url.rstrip(".,;)]}") for url in urls))
+            displayed_urls = 0
+            for url in urls:
+                if QUrl(url).scheme().lower() not in {"http", "https"}:
+                    continue
+                upload_link = QLabel(
+                    f'<a href="{html.escape(url, quote=True)}">{html.escape(url)}</a>'
+                )
+                upload_link.setOpenExternalLinks(True)
+                submissions_layout.addWidget(upload_link)
+                displayed_urls += 1
+            if not displayed_urls:
+                submissions_layout.addWidget(QLabel("No file upload URL"))
+        layout.addWidget(submissions_group)
 
         def save_student_changes():
             updated_email = student_email.text().strip().lower()
@@ -2505,6 +2637,15 @@ class CSADashboard(QMainWindow):
         self.status.setText(f"Exported pin history CSV: {path}")
 
     def closeEvent(self, event):
+        sync_worker = getattr(self, "ms_cloud_sync_worker", None)
+        if sync_worker is not None and sync_worker.isRunning():
+            QMessageBox.warning(
+                self,
+                "MS Cloud Sync in progress",
+                "Wait for the current import to finish before closing the app.",
+            )
+            event.ignore()
+            return
         worker = getattr(self, "graph_mail_worker", None)
         if worker is not None and worker.isRunning():
             QMessageBox.warning(

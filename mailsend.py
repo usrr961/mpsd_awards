@@ -87,15 +87,16 @@ def sign_out_account() -> Optional[str]:
     return email
 
 
-def acquire_interactive_token() -> str:
+def acquire_interactive_token(scopes=None) -> str:
     """Reuse a cached token or sign in through the default browser."""
+    requested_scopes = scopes or SCOPES
     cache = _get_token_cache()
     application = _get_public_client_application()
     accounts = application.get_accounts()
-    token_result = application.acquire_token_silent(SCOPES, account=accounts[0]) if accounts else None
+    token_result = application.acquire_token_silent(requested_scopes, account=accounts[0]) if accounts else None
     if not token_result:
         token_result = application.acquire_token_interactive(
-            scopes=SCOPES,
+            scopes=requested_scopes,
             login_hint="",
         )
     _save_token_cache(cache)

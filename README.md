@@ -113,6 +113,12 @@ The **Email Center** has a separate Microsoft Graph section for sending the conf
 
 On send, the app checks for a cached Microsoft token and otherwise opens the default browser for interactive sign-in. In the Entra app registration, add `http://localhost` under **Authentication > Mobile and desktop applications** and enable **Allow public client flows** under **Authentication > Advanced settings**. The app reports these steps when Entra returns `AADSTS7000218`. Sign in with an account authorized to send mail in the configured Microsoft tenant. The modal can send the selected student's personalized first letter to the specified test address, or send to all listed recipients; no mail is sent before that choice. Microsoft tenant or administrator consent may be required for the `Mail.Send` permission. Microsoft Graph simple file attachments are limited to 3 MB; the app reports an error if the DOCX exceeds that limit.
 
+### MS Cloud Sync
+
+On the first **Data Imports** page, save the Microsoft Excel workbook's sharing URL, then choose **MS Cloud Sync: Import Sheet2**. The app reads the `Student Name`, `Student id`, `Hours Submitted`, and `File upload URL` columns using the signed-in Microsoft work or school account. Rows match by student ID or an unambiguous name. A file upload URL already stored on a submission is skipped on future syncs; the upload URL, not name, ID, or hours, identifies a previously imported response. The page also links to the Community Service Hours Submission form and provides **View Excel Workbook**.
+
+The workbook sign-in uses delegated Microsoft access. In the existing Entra app registration, configure `http://localhost` under **Authentication > Mobile and desktop applications**, enable **Allow public client flows**, and add the delegated Microsoft Graph `Files.ReadWrite` permission. The Excel workbook API requires this permission even though the sync operation only reads data. Each signed-in user must have permission to the workbook; an anyone-with-the-link setting does not replace Microsoft sign-in for Graph access. Tenant policy may require admin consent.
+
 In the shared LAN web dashboard, the **Hours** column can be edited per student. Saving a new cumulative total updates their recorded submissions and recalculates the current award; the change is recorded in recent activity.
 
 Install the Python dependencies with:
@@ -166,7 +172,7 @@ Hours Submitted
 File Upload URL
 ```
 
-`Email` and `Hours Submitted` are required. Hours imports always use the current academic year; `Timestamp` and `School Year` are ignored, and `File Upload URL` is stored when present.
+`Hours Submitted` and at least one student identifier are required: `Email`, `Student ID`, or `Student Name`. Names must uniquely identify a student in the roster; rows with ambiguous or conflicting identifiers are skipped. Hours imports always use the current academic year; `Timestamp` and `School Year` are ignored, and `File Upload URL` is stored when present.
 
 ### 2027 Pin History
 
